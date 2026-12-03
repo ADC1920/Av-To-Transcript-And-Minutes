@@ -694,6 +694,95 @@ def test_mcp_artifact_lookup():
             m.JOBS_DIR = old
 
 
+def test_readable_transcript():
+    """成稿可读性：时间戳格式、噪声过滤、发言块合并、短插话内联。
+
+    这组函数决定成稿版面，出错不会崩、只会让稿子变难看或丢内容，
+    所以每条规则都单独断言具体取值。
+    """
+    print("[新] 会议原文可读性：时间戳 / 噪声 / 合并 / 插话内联")
+    import av_to_transcript_and_minutes as pipe
+
+    # 规则 1：时间戳不足 1 小时不带小时位，超过则带——旧实现只取分钟，2 小时印成 [112:09]
+    check("时间戳 0ms", pipe._fmt_ts(0) == "00:00", pipe._fmt_ts(0))
+    check("时间戳 59s", pipe._fmt_ts(59_000) == "00:59", pipe._fmt_ts(59_000))
+    check("时间戳 59:59", pipe._fmt_ts(3_599_000) == "59:59", pipe._fmt_ts(3_599_000))
+    check("时间戳 1小时整", pipe._fmt_ts(3_600_000) == "1:00:00", pipe._fmt_ts(3_600_000))
+    check("时间戳 1:52:09", pipe._fmt_ts(6_729_000) == "1:52:09", pipe._fmt_ts(6_729_000))
+
+    # 规则 2：噪声判定只抓整块，不误伤正常短句
+    for noise in ("嗯。", "啊，", "うん。", "네.", "Ừ.", "# Ah # ah.", "那么。", "就是。", "。"):
+        check(f"判为噪声 {noise!r}", pipe.is_noise_text(noise), noise)
+    for real in ("我问的不是这个问题。", "hello world.", "这个 API 要改。",
+                 "OK，那就这样。", "对股权质押。", "好的，我同意。"):
+        check(f"不判噪声 {real!r}", not pipe.is_noise_text(real), real)
+
+    # 规则 3：句首语气词删掉，句中语气词保留（「好啊，我们走」删了会改语义）
+    check("删句首语气词", pipe.strip_fillers("啊，他联系了我。") == "他联系了我。",
+          pipe.strip_fillers("啊，他联系了我。"))
+    check("删子句首语气词", pipe.strip_fillers("他说。嗯，然后走了。") == "他说。然后走了。",
+          pipe.strip_fillers("他说。嗯，然后走了。"))
+    check("保留句中语气词", pipe.strip_fillers("这个方案啊，需要确认。") == "这个方案啊，需要确认。",
+          pipe.strip_fillers("这个方案啊，需要确认。"))
+    check("保留感叹语气词", pipe.strip_fillers("好啊，我们走。") == "好啊，我们走。",
+          pipe.strip_fillers("好啊，我们走。"))
+
+    # 规则 4：同一人、间隔 ≤TURN_MERGE_GAP_MS(2500) 合并成一块；超过则断块
+    def mk(spk, s, e, t):
+        return {"spk": spk, "spk_name": None, "start_ms": s, "end_ms": e, "text": t}
+
+    gap = pipe.TURN_MERGE_GAP_MS
+    turns = pipe.build_turns([mk(0, 0, 1000, "第一句。"), mk(0, 1000 + gap - 500, 3000 + gap, "第二句。")])
+    check("同人阈值内合并", len(turns) == 1 and turns[0]["text"] == "第一句。第二句。",
+          [(t["spk"], t["text"]) for t in turns])
+    turns = pipe.build_turns([mk(0, 0, 1000, "第一句。"), mk(0, 1000 + gap + 500, 3000 + gap, "第二句。")])
+    check("同人超阈值断块", len(turns) == 2, len(turns))
+    turns = pipe.build_turns([mk(0, 0, 1000, "甲说。"), mk(1, 1100, 2000, "乙说。")])
+    check("异人不合并", len(turns) == 2, len(turns))
+
+    # 规则 5：异人极短应答内联进前一段，且前后是同一个人
+    turns = pipe.build_turns([
+        mk(0, 0, 5000, "长发言内容比较长。"), mk(1, 5000, 5600, "嗯。"),
+        mk(0, 5700, 9000, "继续说。")])
+    check("插话内联进前一段", len(turns) == 1, len(turns))
+    check("内联保留归属", "〔说话人1：嗯。〕" in turns[0]["text"], turns[0]["text"])
+    check("内联计数", turns[0]["inline"] == 1, turns[0]["inline"])
+    # 反例：后一段不是前一个人的话（真换人了），不能内联
+    turns = pipe.build_turns([
+        mk(0, 0, 5000, "长发言内容比较长。"), mk(1, 5000, 5600, "嗯。"),
+        mk(1, 5700, 9000, "我接着说。")])
+    check("换人时不内联", len(turns) == 2, len(turns))
+    # 反例：被打断的半句（带逗号、话没说完）不是应答，必须独立保留
+    turns = pipe.build_turns([
+        mk(0, 0, 5000, "长发言内容比较长。"), mk(1, 5000, 5600, "但是呢，他们两。"),
+        mk(0, 5700, 9000, "继续说。")])
+    check("带逗号的半句不内联", len(turns) == 3, [(t["spk"], t["text"]) for t in turns])
+    check("半句原样保留", turns[1]["text"] == "但是呢，他们两。", turns[1]["text"])
+
+    # 规则 6：切段不切断内联括号（否则成稿出现孤立的「〕」）
+    sents = pipe._split_sentences("前一句。〔说话人0：嗯。〕后一句。")
+    check("内联括号不被切断", all(s.count("〔") == s.count("〕") for s in sents), sents)
+    check("切点落在括号之后", sents == ["前一句。", "〔说话人0：嗯。〕后一句。"], sents)
+
+    # 规则 7：meeting_md 首行形态保持 `[mm:ss] 名字：文本`——纪要校验器按它抓归属
+    payload = {"lines": [mk(0, 0, 1000, "问了。"), mk(1, 2000, 3000, "答了。")],
+               "overlaps": []}
+    md = pipe.meeting_md(payload, "x")
+    check("首行时间戳+名字+冒号", "[00:00] 说话人0：问了。" in md, md[:120])
+    check("第二条发言保时间戳", "[00:02] 说话人1：答了。" in md, md[:160])
+    # raw 开关：外语幻觉与逐句粒度都要保留
+    noisy = {"lines": [mk(0, 0, 1000, "问了。"), mk(1, 2000, 3000, "うん。")], "overlaps": []}
+    readable = pipe.meeting_md(noisy, "y")
+    raw_md = pipe.meeting_md(noisy, "y", drop_noise=False, merge_gap_ms=0)
+    check("默认丢外语幻觉", "うん。" not in readable, readable[-80:])
+    check("raw 模式保留外语幻觉", "うん。" in raw_md, raw_md[-80:])
+    # 纯语气应答有归属意义：能内联就内联，不当噪声丢掉
+    filler = {"lines": [mk(0, 0, 5000, "长发言。"), mk(1, 5000, 5600, "嗯。"),
+                        mk(0, 5700, 9000, "接着说。")], "overlaps": []}
+    md2 = pipe.meeting_md(filler, "z")
+    check("纯语气应答内联保留", "〔说话人1：嗯。〕" in md2, md2[-160:])
+
+
 def main():
     test_manifest_item()
     test_mcp_params()
@@ -712,6 +801,7 @@ def main():
     test_cli_json_contract()
     test_mcp_minutes_tools()
     test_mcp_artifact_lookup()
+    test_readable_transcript()
     print(f"\n合计 {passed + failed}，PASS {passed}，FAIL {failed}")
     return 0 if failed == 0 else 1
 

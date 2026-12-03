@@ -963,6 +963,213 @@ def _fmt_dur(ms) -> str:
     return f"{h}小时{m:02d}分{s:02d}秒" if h else f"{m}分{s:02d}秒"
 
 
+def _fmt_ts(ms) -> str:
+    """毫秒 -> 时间戳，超 1 小时自动带小时位（1:52:09），否则 mm:ss。
+
+    旧实现是 `divmod(秒, 60)` 只取分钟，2 小时素材印成 `[112:09]`——数值没错，
+    但读者换算不出是第几小时。改成带小时位后，下游解析器要能认两种形态，
+    见 tools/speaker_timeline.py 与纪要校验器的 `_TS_RE`。
+    """
+    s = max(0, int(ms)) // 1000
+    h, r = divmod(s, 3600)
+    m, s = divmod(r, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+# ---- 成稿可读性：清洗与合并（纯函数，无 IO，可单测） ----
+# 背景：原始转写是「一句一块」，1 小时 52 分的双人通话实测 1017 个有效块里有 25% 是
+# ≤4 字的碎块（「嗯。」「那么。」「对。」），5% 是把语气词误听成日/韩/泰文的幻觉块。
+# 每块独占一段 + 段间空行，正文就退化成 25 页流水账。这里做三件事把版面压回可读：
+#   ① 过滤幻觉与纯语气应答   ② 同一发言人的相邻块合并   ③ 极短插话内联进前一段
+# 只作用于成稿渲染，不改 payload——转写缓存、srt/vtt/rttm 都还按原始粒度走。
+
+# 纯语气字：整块只由这些字（含标点）构成即视为无信息应答
+_CJK_FILLER_CHARS = "嗯啊哦呃唉呀诶嘛噢哎欸哪吧呢哈嘿額额"
+# 低信息口头语：整块等于其中之一才丢，不做子串匹配（「就是说」出现在长句里是正常表达）
+_LOW_INFO_FRAGMENTS = frozenset({
+    "就是", "那么", "这个", "然后", "对", "对呀", "好", "是的", "所以说",
+    "反正就是说", "然后呢", "就是说", "这个呢", "嗯嗯", "嗯哼", "那个",
+})
+# 中文素材里出现这些字符区段，基本都是把语气词/杂音误识别成外语的幻觉。
+# 拉丁扩展区段（U+0100–024F、U+1EA0–1EF9）单独列出：越南语「Ừ.」「Thế nào?」这类
+# 幻觉只靠「纯 ASCII 短块」规则抓不到，而正常中文技术文本几乎不用带变音符的拉丁字母。
+_FOREIGN_RANGES = re.compile(
+    r"[\u3040-\u30ff\uac00-\ud7af\u0400-\u04ff\u0e00-\u0e7f\u0100-\u024f\u1ea0-\u1ef9]")
+# 拆句：只在句末标点后切（问号感叹号也算），切点保留在句子上
+_SENT_SPLIT = re.compile(r"(?<=[。！？!?])")
+
+# 合并参数：同一发言人、间隔不超过此值视为一口气说完。
+# 实测（1h52m 双人通话，1017 块）：1500ms→283 块，2500ms→263 块，4000ms→255 块；
+# 2500 之后收益趋平（再放 1500ms 只多压 3%），而阈值越大越容易把「停两秒换气」
+# 和「真的另起一段」混为一谈，所以取 2500 而不是继续往上堆。
+TURN_MERGE_GAP_MS = 2500
+# 短插话判定：字符数与时长同时满足才算「嗯」「对」这类应答，避免把真发言折掉
+SHORT_TURN_MAX_CHARS = 8
+SHORT_TURN_MAX_MS = 2500
+# 单个发言块超过此字数就按句切段：合并后动辄上千字，不切会糊成一片
+READABLE_PARA_CHARS = 200
+
+
+def is_noise_text(text: str) -> bool:
+    """整块是否为「无信息噪声」：外语幻觉 / 纯语气字 / 低信息口头语。
+
+    只判整块，不做子串删除——成稿要能对着原话核，句子中途的语气词留着无妨，
+    整块只剩语气词才是版面噪声。
+    """
+    return _noise_kind(text) is not None
+
+
+def _noise_kind(text: str):
+    """噪声分类，决定这块该怎么处置；不是噪声返回 None。
+
+    「直接丢」与「可内联」必须分开：外语幻觉（「うん。」「Ừ.」）是识别错误，
+    丢掉就对了；而「嗯。」「对。」是真实的应答，信息量为零但**归属有意义**——
+    王总在阮总说话时插了一声「嗯」，读者该看到这声应答属于谁。
+    一刀切丢掉会把所有插话变成沉默，成稿比原来更失真。
+    """
+    core = re.sub(r"^#+\s*", "", (text or "").strip()).strip("。，、！？…·~～ 　")
+    if not core:
+        return "empty"
+    if _FOREIGN_RANGES.search(core):
+        return "hallucination"
+    # 纯拉丁字母的短块（"# Ah!" "Mhm." 之类），中文素材里同属幻觉。
+    # 判断前先剥掉 # 标记与标点——「# Ah # ah.」去掉符号后是「Ah  ah」，
+    # 只按原串匹配会漏进成稿（实测残留过）。
+    latin = re.sub(r"[#\s.!?'\",~-]+", "", core)
+    if latin and len(latin) <= 4 and latin.isascii() and latin.isalpha():
+        return "hallucination"
+    # 去标点后什么都不剩：整块只有符号
+    if not re.sub(r"[\W_]+", "", core):
+        return "empty"
+    if re.fullmatch(f"[{_CJK_FILLER_CHARS}]+", core):
+        # 纯语气应答：可以内联进前一段保留归属
+        return "filler"
+    if core in _LOW_INFO_FRAGMENTS:
+        # 「那么」「这个」这类口头语：没有回应语义，内联反而添乱
+        return "fragment"
+    return None
+
+
+def _split_sentences(text: str) -> list:
+    """按句末标点切句；无标点的整块原样返回一条，不猜切点。
+
+    内联插话 `〔名字：嗯。〕` 里的句号不参与切分——切开会把 `〔说话人0：那现。`
+    和 `〕` 分到两段，成稿里出现孤零零的右括号，读者以为漏字。
+    实现：先把括号内容替换成占位符，切完再换回来。
+    """
+    held = []
+
+    def _stash(m):
+        held.append(m.group(0))
+        return f"\x00{len(held) - 1}\x00"
+
+    masked = re.sub(r"〔[^〕]*〕", _stash, text or "")
+    parts = [s for s in _SENT_SPLIT.split(masked) if s.strip()]
+    return [re.sub(r"\x00(\d+)\x00", lambda m: held[int(m.group(1))], s) for s in parts]
+
+
+def _is_complete_utterance(text: str) -> bool:
+    """是否以句末标点收尾——用来区分「完整应答」与「被打断的半句」。
+
+    实测反例：「但是呢，他们两。」「〔说话人0：那现。」这类是长句被 VAD 切断的
+    前半个词，本身不是应答。把它们当插话内联进别人的发言里，等于把真内容藏起来、
+    还伪造了归属关系。只有说完的短句才允许内联。
+    """
+    return bool(re.search(r"[。！？!?…]$", (text or "").strip()))
+
+
+# 句首/子句首的语气词 + 逗号：只在这个位置删才安全。
+# 不能全局删「啊」——「好啊，我们走」里的「啊」是语气助词，删掉会改语义；
+# 而句首的「啊，他联系了我」纯属口头起头。实测 1017 块里 193 块命中，字数减 1.4%，
+# 误伤用例（「这个方案啊，需要确认」「唉呀妈呀」）全部不受影响。
+_LEADING_FILLER = re.compile(rf"(?:^|(?<=[。！？，、；：…]))[{_CJK_FILLER_CHARS}]+[，、]\s*")
+
+
+def strip_fillers(text: str) -> str:
+    """删句首语气词。只动子句开头，句中语气词保留（那里可能是语义的一部分）。"""
+    return _LEADING_FILLER.sub("", text or "")
+
+
+def build_turns(lines, merge_gap_ms: int = TURN_MERGE_GAP_MS,
+                short_chars: int = SHORT_TURN_MAX_CHARS,
+                short_ms: int = SHORT_TURN_MAX_MS,
+                drop_noise: bool = True) -> list:
+    """把逐句块重排成可读的发言块列表。
+
+    三步，顺序不能换：
+      ① 分流噪声：幻觉与口头语直接丢，纯语气应答留着走下一步（它有归属意义）
+      ② 极短异人应答内联进前一段，形如「〔王总：嗯〕」——保留信息与归属，
+         同时消掉一次视觉换行；条件苛刻（又短又快），宁可漏折不可错折
+      ③ 同一发言人的相邻块合并成一个大发言块
+
+    返回 [{"spk", "name", "start_ms", "end_ms", "text", "inline"}...]。
+    inline 记录被内联的插话条数，供调用方统计。
+    """
+    items = []
+    for l in lines or []:
+        text = (l.get("text") or "").strip()
+        if not text:
+            continue
+        # 先清语气词再判噪声：「嗯，那么。」清完是「那么。」，才够格当噪声丢掉；
+        # 反过来先判后清，这种块会漏过过滤、最后以「那么。」单独占一段（实测 4 例）
+        text = strip_fillers(text)
+        kind = _noise_kind(text) if drop_noise else None
+        if kind in ("hallucination", "empty", "fragment"):
+            continue
+        start, end = int(l.get("start_ms", 0)), int(l.get("end_ms", 0))
+        is_filler = kind == "filler"
+        items.append({
+            "spk": l.get("spk"),
+            "name": l.get("spk_name") or f"说话人{l.get('spk')}",
+            "start_ms": start, "end_ms": end,
+            "text": text, "inline": 0, "filler": is_filler,
+            # 「短」之外还要「说完且无内部停顿」才够格当插话：被打断的半句
+            # （「但是呢，他们两。」）不算应答，带逗号说明话没说完。
+            # 纯语气应答天然满足这些条件，单独放行。
+            "short": (is_filler or
+                      (len(text) <= short_chars and (end - start) <= short_ms
+                       and _is_complete_utterance(text)
+                       and not re.search(r"[，、；：]", text))),
+        })
+
+    folded = []
+    for i, it in enumerate(items):
+        prev = folded[-1] if folded else None
+        nxt = items[i + 1] if i + 1 < len(items) else None
+        if it["short"] and prev is not None:
+            # A：与前一块同一人 → 直接并进去，不当插话
+            if prev["spk"] == it["spk"] and it["start_ms"] - prev["end_ms"] <= merge_gap_ms:
+                prev["text"] += it["text"]
+                prev["end_ms"] = max(prev["end_ms"], it["end_ms"])
+                continue
+            # B：异人短应答，且后一块回到 prev 的发言人 → 内联，不打乱发言主线。
+            # 判据用起点而非终点：prev 可能是前一阶段刚合并出来的大块，end_ms 已被
+            # 拉长到远超插话的位置（实测 43s 的块 end=43147，插话 end=42404），
+            # 拿 end_ms 比会让条件恒假、插话全部漏折。
+            if (nxt is not None and prev["spk"] == nxt["spk"]
+                    and it["start_ms"] >= prev["start_ms"]):
+                prev["text"] += f"〔{it['name']}：{it['text']}〕"
+                prev["inline"] += 1
+                prev["end_ms"] = max(prev["end_ms"], it["end_ms"])
+                continue
+        folded.append(it)
+
+    merged = []
+    for it in folded:
+        prev = merged[-1] if merged else None
+        if (prev is not None and prev["spk"] == it["spk"]
+                and it["start_ms"] - prev["end_ms"] <= merge_gap_ms):
+            prev["text"] += it["text"]
+            prev["end_ms"] = max(prev["end_ms"], it["end_ms"])
+            prev["inline"] += it["inline"]
+        else:
+            merged.append(it)
+    # 语气词已在入列表时清过一遍；合并会拼接新边界，所以末尾再清一次
+    for it in merged:
+        it["text"] = strip_fillers(it["text"])
+    return merged
+
+
 def speaker_summary(payload: dict) -> str:
     """会议原文顶部的发言概览：谁在场、各说了多久、什么时候开口。
 
@@ -997,23 +1204,51 @@ def speaker_summary(payload: dict) -> str:
     return "\n".join(rows) + "\n\n"
 
 
-def meeting_md(payload: dict, stem: str, low_conf: float = None) -> str:
-    """会议模式：会议原文——按时间顺序完整转写，每段带 [分:秒] 时间戳与说话人标签
+def meeting_md(payload: dict, stem: str, low_conf: float = None,
+               merge_gap_ms: int = TURN_MERGE_GAP_MS,
+               drop_noise: bool = True) -> str:
+    """会议模式：会议原文——按时间顺序完整转写，每个发言块带 [分:秒] 时间戳与说话人标签
     （pyannote 分离可靠后恢复标签；--names 提供人名映射时显示真实姓名）
     供对照审核与纪要提炼；正式纪要由会话内 AI 按 meeting-notes-expert 模板从原文提炼
     low_conf 给定时，置信度低于它的段落行尾加【待校对】（置信度只有 AED/Qwen 产出，
-    云端与旧缓存缺该字段则不标记）"""
+    云端与旧缓存缺该字段则不标记）
+
+    版面按「发言块」而不是「逐句块」组织（见 build_turns）：同一人连续说的话合并成一个
+    段落，极短插话内联成〔名字：嗯〕，纯语气与外语幻觉块丢弃。首行固定是
+    `[mm:ss] 名字：文本`，续段是缩进段落——下游纪要校验器按这个前缀抓发言人归属，
+    形态不变才不会打断提炼链路。
+    """
+    # 置信度按原始逐句块记录：合并后只剩发言块，标在整块末尾没有意义，
+    # 所以先把低置信块的文本挑出来，合并完再看发言块里是否含它们
+    low_texts = set()
+    if low_conf is not None:
+        for l in payload.get("lines") or []:
+            t = (l.get("text") or "").strip()
+            if t and l.get("confidence") is not None and float(l["confidence"]) < low_conf:
+                low_texts.add(t)
+
+    turns = build_turns(payload.get("lines") or [], merge_gap_ms=merge_gap_ms,
+                        drop_noise=drop_noise)
     body = []
-    for l in payload.get("lines") or []:
-        name = l.get("spk_name") or f"说话人{l.get('spk')}"
-        m, s = divmod(int(l.get("start_ms", 0)) // 1000, 60)
-        text = (l.get("text") or "").strip()
-        if text:
-            mark = ""
-            if (low_conf is not None and l.get("confidence") is not None
-                    and float(l["confidence"]) < low_conf):
-                mark = "　【待校对】"
-            body.append(f"[{m:02d}:{s:02d}] {name}：{text}{mark}")
+    for tn in turns:
+        text = tn["text"]
+        # 长发言按句切成多段：单块超过阈值时首段带标签，其余续段独立成段。
+        # 不切的话 1000 字以上的发言块会糊成一片，读者定位不到中途的内容。
+        sents = _split_sentences(text)
+        paras, cur = [], ""
+        for s in sents:
+            if cur and len(cur) + len(s) > READABLE_PARA_CHARS:
+                paras.append(cur)
+                cur = s
+            else:
+                cur += s
+        if cur:
+            paras.append(cur)
+        mark = "　【待校对】" if any(t in text for t in low_texts) else ""
+        head = f"[{_fmt_ts(tn['start_ms'])}] {tn['name']}：{paras[0] if paras else ''}"
+        body.append(head + mark)
+        for p in paras[1:]:
+            body.append(p)
     joined = "\n\n".join(body) if body else "（未检测到语音）"
     return f"# 会议原文：{stem}\n\n{speaker_summary(payload)}{joined}\n"
 
@@ -1064,7 +1299,9 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
     # （实测：改 --names 重跑无任何变化）。用标记文件记住上次出稿用的 names，
     # 与本轮不同则视为未完成，走下面的重出稿路径——识别与分离命中缓存，只重新渲染。
     names_stamp = _names_stamp_path(opts, stem_dir, out_stem)
-    cur_names = str(opts.get("names") or "")
+    # stamp 同时编码 names 与 raw_transcript：两者都是纯渲染层参数，不进缓存键，
+    # 若只记 names，切换 --raw-transcript 会在「md 已存在」分支被整份 skip，新格式没机会落地。
+    cur_names = f"{opts.get('names') or ''}|{'raw' if opts.get('raw_transcript') else 'readable'}"
     renamed = cur_names != _read_stamp(names_stamp)
     if md_path.exists() and not force and not needs_srt and not renamed:
         # md 已在：docx 齐备或排版技能缺失才算完成；只差 docx（首跑时技能未装）则只补排版，
@@ -1136,7 +1373,10 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
               "如需区分说话人，可加 --meeting 或 --diarize-engine pyannote 并用 --force 重跑",
               file=sys.stderr)
     use_labels = meeting or bool(opts.get("split_channels"))
-    md_body = meeting_md(payload, stem, opts.get("low_conf_mark")) if use_labels else transcript_md(payload, stem)
+    raw = bool(opts.get("raw_transcript"))
+    md_body = (meeting_md(payload, stem, opts.get("low_conf_mark"),
+                          drop_noise=not raw, merge_gap_ms=0 if raw else TURN_MERGE_GAP_MS)
+               if use_labels else transcript_md(payload, stem))
     if not md_body:
         return "novoice"
     md_path.write_text(md_body, encoding="utf-8")
@@ -1569,6 +1809,10 @@ def main():
                          "mdx_extra 更强但可能引入伪影。换模型会按新模型重跑分离")
     ap.add_argument("--meeting", action="store_true",
                     help="产出会议原文（带时间戳；默认产出转写文稿。转写恒带说话人分离）")
+    ap.add_argument("--raw-transcript", action="store_true",
+                    help="会议原文保留逐句粒度（不合并发言块、不过滤语气词与外语幻觉）。"
+                         "默认会把同一人连续发言合并成块、内联极短插话、丢弃纯语气块，"
+                         "版面可读性显著更好；需要逐句回查原始识别结果时加本参数")
     ap.add_argument("--no-diarize", action="store_true",
                     help="单人素材跳过说话人分离直接整段转写（更快；云端 message 引擎将走整文件一次调用）；"
                          "与 --meeting 互斥")
@@ -1828,7 +2072,9 @@ def main():
             "align_engine": args.align_engine, "language": args.language,
             "max_line": args.max_line,
             # 低置信度标记阈值：纯渲染层参数，不进缓存键（改阈值不该触发重转）
-            "low_conf_mark": None if args.no_conf_mark else args.low_conf_mark}
+            "low_conf_mark": None if args.no_conf_mark else args.low_conf_mark,
+            # 逐句粒度开关：同样是渲染层参数，命中缓存只重出稿，不重跑识别
+            "raw_transcript": args.raw_transcript}
 
     # --json 模式：stdout 只允许出现最后那一个 JSON 对象，其余人类可读输出全部改道 stderr。
     # 不这么做的话 agent 拿到的 stdout 会混着进度行，管道给 jq 直接解析失败。
