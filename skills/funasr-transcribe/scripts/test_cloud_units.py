@@ -309,6 +309,46 @@ finally:
         os.environ["DASHSCOPE_API_KEY"] = _saved_env
     qwen_asr.time = _real_time
 
+print("[7] write_unit_wavs 边界钳制（越界段会让云端整批失败）")
+
+# 业务规则：切给云端的每个 wav 都必须 ≥10ms 有效音频。pyannote 会给出越过音频末尾的
+# 回合（实测 614.9s 素材出现 614.956–614.973s 的段），越界切片写出 0 帧 wav，
+# message 报 NO_VALID_AUDIO_ERROR、omni 报 The audio is empty，一个坏段拖垮整份稿子。
+try:
+    import numpy as np
+    import soundfile as sf
+    from qwen_asr import write_unit_wavs
+
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        audio = (np.sin(np.linspace(0, 2 * np.pi * 440, 16000)) * 0.3).astype(np.float32)
+
+        files = write_unit_wavs(audio, [
+            {"start_ms": 0, "end_ms": 500},        # 正常段：500ms = 8000 样本
+            {"start_ms": 1200, "end_ms": 1500},    # 完全越界（起点已超音频末尾）
+            {"start_ms": 990, "end_ms": 1100},     # 尾部部分越界
+        ], tdp)
+
+        check("越界段不减少单元数", len(files) == 3, f"{len(files)} 个文件")
+
+        lens = [sf.info(f).frames for f in files]
+        check("每个分段 ≥160 样本(10ms)", all(n >= 160 for n in lens), str(lens))
+        check("正常段长度未变(8000)", lens[0] == 8000, f"{lens[0]} 样本")
+
+        # 完全越界的那段（起点已超音频末尾）切片为空，垫静音后必须是真静音。
+        # 注意不能拿「尾部部分越界」那段做这个断言：990–1100ms 切 1000ms 音频，
+        # 还能切出 10ms 真实音频（160 样本），长度刚好达标不触发垫静音，
+        # 内容是原音频残余而不是静音——那是正确行为，真实音频优于静音（实测）。
+        d1, _ = sf.read(files[1])
+        check("完全越界段垫为静音", float(np.abs(d1).max()) == 0.0,
+              str(float(np.abs(d1).max())))
+        # 尾部部分越界段应当保留真实音频（不是被垫成静音）
+        d2, _ = sf.read(files[2])
+        check("部分越界段保留真实音频", float(np.abs(d2).max()) > 0.0,
+              str(float(np.abs(d2).max())))
+except ImportError as e:
+    print(f"  SKIP write_unit_wavs 边界测试（缺依赖：{e}）")
+
 print()
 if fails:
     print(f"FAILED: {len(fails)} 项 -> {fails}")

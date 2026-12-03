@@ -1829,14 +1829,27 @@ def merge_by_speaker(segments, labels, gap_ms, max_ms=60000):
 
 
 def write_unit_wavs(audio, units, tmp_dir):
-    """按单元切临时 wav(边界显式校验)"""
+    """按单元切临时 wav(边界显式校验)
+
+    边界一律钳到 [0, 音频长度]：pyannote 会给出越过音频末尾的回合（实测 614.9s 的素材
+    出现 614.956–614.973s 的段），越界切片写出 0 帧 wav，云端通道对空文件直接整批失败
+    （message 报 NO_VALID_AUDIO_ERROR、omni 报 The audio is empty），一个坏段拖垮整份稿子。
+    钳完仍为空（整段都在末尾之外）就垫 10ms 静音——云端对 <10ms 的文件同样报空，
+    垫静音后正常返回空文本，不改变单元数量与下游 zip 对齐。"""
+    import numpy as np
     import soundfile as sf
+    n_ms = len(audio) * 1000 // 16000   # 16k 单声道样本数 -> 毫秒
     files = []
     for i, u in enumerate(units):
         p = tmp_dir / f"unit_{i:04d}.wav"
         if p.parent != tmp_dir:
             raise RuntimeError("临时分段路径越出临时目录,已终止")
-        sf.write(str(p), audio[u["start_ms"] * 16: u["end_ms"] * 16], 16000)
+        s = min(max(int(u["start_ms"]), 0), n_ms)
+        e = min(max(int(u["end_ms"]), 0), n_ms)
+        seg = audio[s * 16: e * 16]
+        if len(seg) < 160:
+            seg = np.zeros(160, dtype=audio.dtype)
+        sf.write(str(p), seg, 16000)
         files.append(str(p))
     return files
 
