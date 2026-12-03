@@ -63,16 +63,22 @@ def load_rttm(path):
 
 
 def load_docx(path):
-    """从会议原文 docx 解析 `[00:00] 说话人N：文本` 行。"""
+    """从会议原文 docx 解析 `[00:00] 说话人N：文本` 行。
+
+    时间戳两种形态都要认：`mm:ss` 与超 1 小时的 `h:mm:ss`（管线 v2.7 起长素材用后者）。
+    续段（合并发言块被切成多段时的后续段落）不带时间戳前缀，跳过即可——
+    起点时间由首段代表，已足够画泳道。
+    """
     from docx import Document
-    pat = re.compile(r"^\[(\d+):(\d{2})\]\s*([^：:]+)[：:]\s*(.*)$")
+    pat = re.compile(r"^\[(?:(\d+):)?(\d{1,3}):(\d{2})\]\s*([^：:]+)[：:]\s*(.*)$")
     segs = []
     for para in Document(str(path)).paragraphs:
         m = pat.match(para.text.strip())
         if not m:
             continue
-        start = (int(m.group(1)) * 60 + int(m.group(2))) * 1000
-        segs.append({"spk": m.group(3).strip(), "start": start, "end": start, "text": m.group(4).strip()})
+        h, mi, s = int(m.group(1) or 0), int(m.group(2)), int(m.group(3))
+        start = (h * 3600 + mi * 60 + s) * 1000
+        segs.append({"spk": m.group(4).strip(), "start": start, "end": start, "text": m.group(5).strip()})
     if not segs:
         raise SystemExit(f"{path} 里没有 [分:秒] 说话人N： 形式的发言行")
     # docx 只有起点没有终点：用下一条的起点补齐，最后一条按字数估 5 秒
