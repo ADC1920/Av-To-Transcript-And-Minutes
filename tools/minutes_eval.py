@@ -62,7 +62,14 @@ GATES = {
     "source_coverage_min": 0.8,
 }
 
-REQUIRED_SECTIONS = ("会议结论", "关键决策", "待办事项", "会议内容")
+# 骨架识别用：出现其中任一节就按会议纪要口径评。含「关键决策」与「待办事项」，
+# 因为它们虽然已改为条件节（无内容就整节删除），但出现时仍能可靠说明这是会议稿。
+MEETING_SECTIONS = ("会议结论", "关键决策", "待办事项", "会议内容")
+# 必填节：与技能 v1.18 起的 sections.json 一致——meeting.required 只有这两项。
+# 「关键决策」「待办事项」都是条件节：无决议删决策节、无待办删待办节都是合法形态。
+# 旧口径把四项全当必填，导致按新规则删掉决策节的合格稿被判 section_presence=0.75 FAIL
+# （实测：一份无决议的五方磋商纪要因此被误判）。
+MEETING_REQUIRED = ("会议结论", "会议内容")
 # 通用总结（访谈/播客/讲座）的必填节，见 SKILL.md「通用骨架」。
 GENERIC_REQUIRED = ("核心结论", "关键要点", "内容详情")
 NUM_RE = re.compile(r"\d+(?:[.,]\d+)*\s*[%％]?")
@@ -203,8 +210,8 @@ def evaluate(minutes_path: Path, source_text: str) -> dict:
     # 章节名决定用哪套必填节：本工具原有的四项必填节只对会议纪要成立。
     # 访谈/播客/讲座走通用骨架（核心结论/关键要点/内容详情），套会议口径会把
     # 合格的总结判成「必填节齐全度 0」直接 fail（实测踩到）。
-    is_meeting = any(k in sections for k in REQUIRED_SECTIONS)
-    required = REQUIRED_SECTIONS if is_meeting else GENERIC_REQUIRED
+    is_meeting = any(k in sections for k in MEETING_SECTIONS)
+    required = MEETING_REQUIRED if is_meeting else GENERIC_REQUIRED
 
     src_clean = _strip_timestamps(source_text or "")
     src_nums = _numbers(src_clean)
@@ -428,13 +435,23 @@ def selftest() -> int:
         ck("时间戳不给数字背书", rep4["metrics"]["invented_numbers"] >= 1,
            str(rep4["metrics"]["invented_number_list"]))
 
-        # 缺节：删掉关键决策
-        missing = good.replace("## 关键决策", "## 其他内容")
+        # 缺节：删掉真正必填的「会议内容」。
+        # 不能再用「关键决策」做反例——它自技能 v1.18 起是条件节（无决议整节删除合法），
+        # 删掉它不该扣分。这条用例随必填口径一起改，否则测的是旧规则。
+        missing = good.replace("## 会议内容", "## 其他内容")
         p5 = Path(td) / "missing.md"
         p5.write_text(missing, encoding="utf-8")
         rep5 = evaluate(p5, src)
-        ck("缺节被扣分", rep5["metrics"]["section_presence"] < 1.0,
+        ck("缺必填节被扣分", rep5["metrics"]["section_presence"] < 1.0,
            str(rep5["metrics"]["section_presence"]))
+
+        # 反向：删掉条件节「关键决策」不得扣分
+        cond = good.replace("## 关键决策", "## 其他内容")
+        p6 = Path(td) / "conditional.md"
+        p6.write_text(cond, encoding="utf-8")
+        rep6 = evaluate(p6, src)
+        ck("删条件节不扣分", rep6["metrics"]["section_presence"] == 1.0,
+           str(rep6["metrics"]["section_presence"]))
 
     print("SELFTEST", "PASS" if not fails else f"FAIL（{len(fails)} 项）")
     return 0 if not fails else 1
