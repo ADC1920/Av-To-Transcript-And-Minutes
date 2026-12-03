@@ -77,13 +77,14 @@ python qwen_asr.py 长录音.m4a --hotwords "十三希诺,ZCode"   # 热词偏�
 
 | 子模型 | --cloud-model | 通道形态 | 适用 |
 |--------|---------------|----------|------|
-| qwen-audio-3.1-asr-message | `message`（默认） | dashscope SDK WebSocket;非 diarize 时整文件一次调用 | 日常转写首选:整文件直出句级+**字级**时间戳,免本地 VAD/对齐;diarize 时逐段并发(4 线程)+本地声纹聚类,字幕复用云端字级时间戳跳过 fa-zh |
+| qwen-audio-3.1-asr-message | `message`（默认） | dashscope SDK WebSocket;整文件一次调用,本地只跑分离拿说话人边界 | 日常转写首选:整文件直出句级+**字级**时间戳,免本地 VAD/对齐;diarize 时音频仍只传一次,词级时间戳回填到本地发言块;字幕复用云端字级时间戳跳过 fa-zh |
 | qwen3.8-omni-flash | `omni` | OpenAI 兼容;B64 直传,逐段 | 全模态模型兼职转写(无时间戳);默认关思考模式输出纯文本 |
 | qwen-audio-3.1-asr-filetrans | `filetrans` | 异步整文件,**仅公网 URL**（--cloud-url） | 超长音频一键转写,云端说话人分离+字级时间戳;位置参数仅作输出锚点 |
 
 ```bash
 python qwen_asr.py 录音.m4a --engine cloud               # message 默认:整文件一次调用(免 VAD/对齐,快)
-python qwen_asr.py 录音.m4a --engine cloud --diarize --srt  # diarize 时走逐段+本地声纹聚类,字幕按 --max-line 细分
+python qwen_asr.py 录音.m4a --engine cloud --diarize --srt  # 整文件一次上传 + 本地声纹/分离定说话人边界,字幕按 --max-line 细分
+python qwen_asr.py 录音.m4a --engine cloud --diarize --cloud-chunked   # 改回逐段上传(默认整文件;截断时会自动回退)
 python qwen_asr.py 录音.m4a --engine cloud --cloud-model omni   # omni 全模态通道(无时间戳)
 python qwen_asr.py 锚点.wav --engine cloud --cloud-model filetrans \
        --cloud-url "https://.../meeting.mp3" --diarize --srt
@@ -94,13 +95,28 @@ python av_to_transcript_and_minutes.py 录像.mp4 --asr-engine cloud  # 管线�
 - 需要 `DASHSCOPE_API_KEY`（环境变量或注册表 HKCU\Environment,2026-10-07 已写注册表）;message 通道
   另需 `pip install dashscope`（omni/filetrans 通道不需要）。cloud 下 campp 说话人分离、--replace 纠错、
   --itn、--srt 全部照常复用;message/filetrans 的时间戳由云端提供(无需 fa-zh),omni 无时间戳。
-- message 通道整文件单次调用无需本地 VAD,但设了 --diarize 时改走逐段+本地声纹聚类;
+- message 通道整文件单次调用无需本地 VAD;设了 --diarize 时音频**仍然只上传一次**,本地分离只负责
+  产出说话人时间边界,再把云端词级时间戳按时间回填到各发言块（一个云端句子常横跨两人，故降到词级
+  再归属）。`--cloud-chunked` 可强制改回旧的逐段上传;整文件结果覆盖不到音频末尾 80% 或某句缺
+  words 时自动回退逐段,不交半份稿子。实测 63 分钟音频一次调用完整返回,253 个发言块只需 1 次请求;
   --hotwords 全通道支持:message 走即时热词表（随请求传入 {词:4},免预创建;上限 50 条）,omni 走 prompt,filetrans 走参数。
+- **lines 按云端句子粒度输出**（2026-12-03）：整文件路径下每条 line 对应云端一个 sentence，
+  带 `sentence:true`，起止是**真实开口时间**而非含静音的 VAD 块边界（实测 31–6764ms 收紧为 200–7340ms）。
+  云端 `sentence_end` 是权威断句信号——实测全为 true、跨句间隙中位 1740ms、句内词间隙中位 0ms，
+  比「按标点+停顿猜切点」可靠，不要用启发式覆盖。同人长发言因此不再糊成 60s 一大块。
+- **逐段路径的段边界伪标点防护**：`--cloud-chunked` 时每段是独立请求，模型看不到下文会把半句
+  硬补「。」。`drop_trailing_pseudo_stop` 只在「后面还有段 + 全段仅末尾一个句末标点 + 摘完仍有内容字」
+  三条件同时满足时摘掉；段内已自然收过句则不动。英文句点不在处理范围（缩写/小数歧义太大）。
+- **message 通道带退避重试**：整文件模式一份稿子只发一次请求，一次抖动就整份失败，故对 429/5xx
+  与网络异常按 3s/7.5s 退避重试（`retries=2`）；4xx 参数错误不重试，直接退出。
 - 接口格式经真实探针验证:message 走 dashscope.audio.asr.Recognition（WebSocket,本地 wav 直传）;
   omni 走 OpenAI 兼容 chat/completions（data:;base64,逐段）;filetrans 只收公网 URL（本地文件
   无 OSS 时不要用 filetrans,用默认 message）;三款均按量计费、每模型有 10 小时免费额度。
 - 管线 `--no-diarize`:单人素材跳过说话人分离直接整段转写（更快;云端 message 将走整文件一次调用），与 --meeting 互斥，缓存独立（"不分人"键）。
 - speaker_id 从 0 的整数,与本地 campp 编号一致,--names 语义相同。
+- **云端不提供说话人标签**（2026-12-03 实测）：message 通道传 `diarization_enabled=True` 返回的
+  `speaker_id` 恒为 null，因此 diarize 场景的说话人归属只能由本地分离提供；filetrans 通道的
+  `speaker_id` 才是云端给的。这也是整文件路径「本地定边界 + 云端出文本」的原因。
 - **本机云端优先用法**：`ASR_ENGINE=cloud` 已设为本机默认，直接跑管线即走云端，无需每次带 `--asr-engine cloud`。`--device` 默认自动选（CUDA 可用则 `cuda:0`，否则 `cpu`），本机装的是 cu130 版 torch，分离环节走 GPU，32 秒双人素材走 VAD + campp 约 13 秒完成（含模型加载）。
 - **VAD 断句必须显式传阈值**：funasr 1.4.19 起 fsmn-vad 在未传 `max_end_silence_time` 时启用动态静音阈值，长语音下阈值逐步放宽，1.5 秒静音间隙切不开、整段被判成一段，下游「段数<2 跳过聚类」静默退化成单说话人。`qwen_asr.py` 已固定传 800ms 关闭该逻辑（实测 32 秒素材由 1 段恢复为 5 段）。
 

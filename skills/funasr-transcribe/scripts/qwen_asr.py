@@ -88,6 +88,11 @@ PYANNOTE_MIN_CHUNK_S = 30  # 块长下限(秒)：实测 10s 块内 pyannote 把�
 # 例外：纯新增的可选字段不升版本（如 lines.confidence）。升版本会让全部旧缓存失效、
 # 素材全量重转，代价是数小时 GPU；而缺一个可选字段只是「读不到该字段」，下游 .get 已兜底。
 # 判断界线是「旧数据会不会被误读成新语义」——会，才升。
+#
+# 2026-12-03 云端整文件路径的 lines 由块级变句级：**刻意不升版本**。它只是云端路径的
+# 产出口径变化，本地 qwen/aed 的 lines 完全没动；升版本会让全部本地缓存一起失效，
+# 为一条云端路径白烧数小时 GPU。两条路径本来就各有缓存键维度（主脚本的 cloud_whole
+# 会把「整文件」计入键名），旧云端块级缓存与新的整文件缓存不同名，不会串用。
 SCHEMA_VERSION = 1
 # Qwen3 强制对齐模型（--align-engine native 时用；与 ASR 主模型分开，需另行下载约 1.2GB）
 ALIGNER_MS = Path(os.path.expanduser("~")) / ".cache" / "modelscope" / "models" / \
@@ -542,9 +547,15 @@ def _cloud_hotword_vocab(hotwords, log=None):
     return {w: 4 for w in words}
 
 
-def _cloud_message_seg(path, ctx):
-    """message 通道单段/单文件:dashscope SDK(WebSocket),本地 wav 直传;
-    返回 (全文, 字级时间戳[[start_ms, end_ms], ...] 相对本段起点)"""
+def _cloud_message_sentences(path, ctx, retries=2):
+    """message 通道单次调用(dashscope SDK WebSocket,本地 wav 直传),返回 sentence 列表。
+
+    保留原始 sentence(含 words),因为整文件模式要把词级时间戳重新归属到说话人发言块;
+    只取文本的调用方走 _cloud_message_seg。
+
+    重试：整文件模式一份稿子只发一次请求，一次网络抖动就整份失败，代价不可接受
+    （实测 63 分钟音频单次调用要 2~4 分钟）。这里对 429/5xx 与网络异常按 3s/7.5s
+    退避重试，与 cloud_post 的策略一致。4xx 参数类错误重试无用，直接退出。"""
     try:
         import dashscope
         from dashscope.audio.asr import Recognition
@@ -555,12 +566,174 @@ def _cloud_message_seg(path, ctx):
     vocab = _cloud_hotword_vocab(ctx.get("hotwords"))
     if vocab:
         kw["vocabulary"] = vocab
-    rec = Recognition(model=CLOUD_MODELS["message"], format="wav", sample_rate=16000,
-                      callback=None, **kw)
-    res = rec.call(str(path))
-    if getattr(res, "status_code", None) != 200:
-        sys.exit(f"message 通道失败: {getattr(res, 'message', res)}")
-    sents = res.get_sentence() or []
+    log = ctx.get("log") or (lambda m: None)
+    delay = 3
+    last = None
+    for i in range(retries + 1):
+        try:
+            rec = Recognition(model=CLOUD_MODELS["message"], format="wav", sample_rate=16000,
+                              callback=None, **kw)
+            res = rec.call(str(path))
+            code = getattr(res, "status_code", None)
+            if code == 200:
+                return res.get_sentence() or []
+            last = (code, getattr(res, "message", res))
+            if code in (429, 500, 502, 503, 504) and i < retries:
+                log(f"[warn] message 通道返回 {code}，{delay}s 后重试({i + 1}/{retries})")
+                time.sleep(delay)
+                delay *= 2.5
+                continue
+            sys.exit(f"message 通道失败: {last[1]}")
+        except Exception as e:      # SDK 侧网络异常类型不统一，统一按可重试处理
+            last = (type(e).__name__, str(e)[:200])
+            if i < retries:
+                log(f"[warn] message 通道网络异常 {type(e).__name__}，{delay}s 后重试"
+                    f"({i + 1}/{retries})")
+                time.sleep(delay)
+                delay *= 2.5
+                continue
+            sys.exit(f"message 通道网络失败: {last[0]}: {last[1]}")
+
+
+def cloud_word_items(sents):
+    """sentence.words -> 词级项 [{start_ms, end_ms, text, punct, sent_end}]，按时间排序。
+
+    标点单独放在 punctuation 字段里（实测 words 的 text 不含标点），拼回文本时要带上，
+    否则整段稿子会变成没有标点的一长串。
+
+    sent_end 标记「该词是该云端句子的最后一个词」。云端已经自己做了断句（实测
+    sentence_end 全为 True，跨句间隙中位 1740ms、句内词间隙中位 0ms），这是比
+    「按标点+停顿猜切点」更可靠的信号——不要用启发式覆盖它。"""
+    items = []
+    for s in sents:
+        ws = s.get("words") or []
+        for i, w in enumerate(ws):
+            txt = w.get("text") or ""
+            punct = w.get("punctuation") or ""
+            if not txt and not punct:
+                continue
+            items.append({"start_ms": int(w.get("begin_time") or 0),
+                          "end_ms": int(w.get("end_time") or 0),
+                          "text": txt, "punct": punct,
+                          "sent_end": bool(s.get("sentence_end")) and i == len(ws) - 1})
+    items.sort(key=lambda x: (x["start_ms"], x["end_ms"]))
+    return items
+
+
+def assign_words_to_units(items, units):
+    """词级项按时间归属到发言块，返回与 units 等长的 [{text, ts, words, sents}]。
+
+    归属判据按优先级：
+      1) 词与发言块区间有重叠 -> 归给重叠量最大的块（同量取更早的）；
+      2) 完全不重叠（词落在静音间隙或块外）-> 归给时间距离最近的块。
+    一条词只会归一个块，所以既不丢词也不会被两段重复计入。
+
+    ts 为该块内字符级时间戳（相对块起点），词内按字符数均分；标点不占时间。
+    整文件上传时云端句子边界与本地说话人边界无关，一个句子常横跨两人，
+    必须降到词级再按时间重新归块——这是「整段上传 + 本地说话人标签」能成立的关键。
+
+    sents 为块内句子：[{start_ms, end_ms, text}]，按云端 sentence_end 边界切。
+    同一人连说十几分钟时，块本身会被 --max-unit 硬切、块内又不再分句，整段成稿
+    会糊成一大片；句子层把「发言块」和「可读句子」解耦，各句自带绝对时间戳。"""
+    slots = [{"text": "", "ts": [], "words": [], "sents": []} for _ in units]
+    if not units or not items:
+        for u, slot in zip(units, slots):
+            slot["ts"] = []
+        return slots
+    spans = [(int(u["start_ms"]), int(u["end_ms"])) for u in units]
+    for it in items:
+        a, b = it["start_ms"], it["end_ms"]
+        best, best_key = None, None
+        for i, (s, e) in enumerate(spans):
+            overlap = min(b, e) - max(a, s)
+            if overlap > 0:
+                key = (-overlap, s)
+                if best_key is None or key < best_key:
+                    best, best_key = i, key
+        if best is None:
+            mid = (a + b) // 2
+            best = min(range(len(spans)),
+                       key=lambda i: (0 if spans[i][0] <= mid <= spans[i][1]
+                                      else min(abs(mid - spans[i][0]), abs(mid - spans[i][1])),
+                                      spans[i][0]))
+        slots[best]["words"].append(it)
+    for u, slot in zip(units, slots):
+        slot["words"].sort(key=lambda x: (x["start_ms"], x["end_ms"]))
+        slot["text"] = "".join(w["text"] + w["punct"] for w in slot["words"])
+        base = int(u["start_ms"])
+        ts = []
+        for w in slot["words"]:
+            chars = [c for c in w["text"] if c not in PUNCT]
+            if not chars:
+                continue
+            wb, we = w["start_ms"] - base, w["end_ms"] - base
+            nn = len(chars)
+            ts.extend([[wb + (we - wb) * i // nn, wb + (we - wb) * (i + 1) // nn]
+                       for i in range(nn)])
+        slot["ts"] = ts
+        # 块内句子：按云端 sentence_end 收句，句时间取首末词的绝对时间
+        cur = []
+        for w in slot["words"]:
+            cur.append(w)
+            if w.get("sent_end"):
+                slot["sents"].append(_words_to_sent(cur))
+                cur = []
+        if cur:
+            slot["sents"].append(_words_to_sent(cur))
+    return slots
+
+
+def _words_to_sent(words):
+    """一组词 -> 句子记录 {start_ms, end_ms, text}，时间取词的真实绝对边界"""
+    return {"start_ms": int(words[0]["start_ms"]),
+            "end_ms": int(words[-1]["end_ms"]),
+            "text": "".join(w["text"] + w["punct"] for w in words)}
+
+
+def whole_file_coverage_ok(items, duration_ms, min_ratio=0.8):
+    """整文件结果是否覆盖到音频末尾。
+
+    云端对超长音频没有文档化的硬上限，但一旦静默截断，输出看起来完全正常、
+    只是后半段整段消失。用「最后一个词的时间戳 / 音频时长」做机检：低于 80%
+    判为可疑，调用方回退逐段上传，宁可慢也不交半份稿子。"""
+    if not items or duration_ms <= 0:
+        return False
+    return max(it["end_ms"] for it in items) >= duration_ms * min_ratio
+
+
+def drop_trailing_pseudo_stop(text, has_next):
+    """逐段上传时的段边界伪标点防护：摘掉「模型看不到下文硬补的句末标点」。
+
+    为什么需要：逐段上传时每个 VAD/pyannote 段都是**独立请求**，模型看不到后文，
+    会把段末不完整的半句强行补上「。」。这类标点不是真实句末，却是下游唯一能看到的
+    段边界信号——直接采信会把「我今天想说的是」切成一个完整句，成稿读起来支离破碎。
+
+    判据（三条同时满足才摘，宁可漏摘不可错摘）：
+      1) 该段后面还有段（末段没有「下文缺失」问题，它是真的说完了）；
+      2) 全段只有一个句末标点且就在末尾（段内已自然收过句，段末这个是正常收句）；
+      3) 摘掉后仍以汉字/字母/数字结尾（不是只剩标点）。
+
+    has_next=False 时原样返回。返回新字符串，不改入参。"""
+    if not has_next:
+        return text
+    t = text or ""
+    core = t.rstrip()
+    if not core or core[-1] not in HARD_STOP:
+        return text
+    # 段内已出现过其它句末标点：说明这段内部自然收过句，末尾这个不该动
+    if any(ch in HARD_STOP for ch in core[:-1]):
+        return text
+    stripped = core[:-1].rstrip()
+    # 摘完必须还剩内容字（isalnum 对汉字为 True），否则宁可保留原样
+    if not stripped or not stripped[-1].isalnum():
+        return text
+    return stripped
+
+
+def _cloud_message_seg(path, ctx):
+    """message 通道单段/单文件:dashscope SDK(WebSocket),本地 wav 直传;
+    返回 (全文, 字级时间戳[[start_ms, end_ms], ...] 相对本段起点)"""
+    sents = _cloud_message_sentences(path, ctx)
     text = "".join((s.get("text") or "") for s in sents).strip()
     ts = []   # 词级时间戳 -> 字符级(词内均分),供 subtitle_units 复用
     for s in sents:
@@ -590,6 +763,57 @@ def _cloud_omni_seg(path, ctx):
     return ((j.get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
 
 
+def cloud_transcribe_whole_file(path, units, ctx, t2s=None, matcher=None, itn=None,
+                                duration_ms=None):
+    """整文件一次上传转写，再把词级结果按时间归属到本地说话人发言块。
+
+    为什么要这条路径：逐段上传是「把本地 VAD/pyannote 的段边界原样搬到云端」，
+    一段一次 WebSocket 调用，几小时会议就是上千次往返，耗时与限流风险都随段数上涨。
+    云端 message 通道支持整文件(实测 63 分钟一次调用完整返回)，因此正确做法是
+    「音频只传一次、识别只做一次」，本地分离只负责给出说话人时间边界。
+
+    与逐段路径的区别只在传输层：热词、繁转简、ITN、专名纠错全部照旧走同一套后处理，
+    所以两条路径的文本口径一致。返回与 transcribe_batch 同构的 parsed（每块一条），
+    并额外带 cloud_words 供字幕复用。
+
+    截断保护：云端结果覆盖不到 duration_ms 的 80% 时返回 None，由调用方回退逐段上传。"""
+    sents = _cloud_message_sentences(path, ctx)
+    # 整文件模式完全靠 words 的绝对时间戳把文本塞回发言块，某句只回 text 不回 words
+    # 就意味着那句文本无处安放。宁可回退逐段上传，也不能静默丢句。
+    for s in sents:
+        if (s.get("text") or "").strip() and not (s.get("words") or []):
+            return None
+    items = cloud_word_items(sents)
+    if not whole_file_coverage_ok(items, int(duration_ms or 0)):
+        return None
+    slots = assign_words_to_units(items, units)
+    out = []
+    for slot in slots:
+        txt = slot["text"]
+        if t2s is not None:
+            txt = t2s(txt)
+        if itn is not None:
+            txt = itn(txt)
+        item = {"language": None, "transcription": apply_replace(txt, matcher)}
+        if slot["ts"]:
+            item["cloud_words"] = slot["ts"]
+        # 块内句子：文本与时间都过同一套后处理，保证与 transcription 口径一致。
+        # 整文件路径的句边界来自云端 sentence_end，可信度高，不需要伪标点防护。
+        if slot["sents"]:
+            out_sents = []
+            for sn in slot["sents"]:
+                stx = sn["text"]
+                if t2s is not None:
+                    stx = t2s(stx)
+                if itn is not None:
+                    stx = itn(stx)
+                out_sents.append({"start_ms": sn["start_ms"], "end_ms": sn["end_ms"],
+                                  "text": apply_replace(stx, matcher)})
+            item["cloud_sents"] = out_sents
+        out.append(item)
+    return out
+
+
 def cloud_transcribe_batch(audio_paths, ctx, t2s=None, matcher=None, itn=None):
     """cloud 同步引擎逐段转写,返回与 transcribe_batch 同构的 parsed
     ctx: {key,model,log,hotwords};model 为 message/omni 之一(message 走 SDK WebSocket,
@@ -606,7 +830,10 @@ def cloud_transcribe_batch(audio_paths, ctx, t2s=None, matcher=None, itn=None):
     with ThreadPoolExecutor(max_workers=4) as ex:
         raw = list(ex.map(one, audio_paths))
     out = []
-    for txt, cts in raw:
+    for i, (txt, cts) in enumerate(raw):
+        # 段边界伪标点防护：非末段时，若整段只有一句且以句末标点收尾，那是模型
+        # 看不到下文硬补的标点，不是真句末。摘掉后可避免把半句切成完整句。
+        txt = drop_trailing_pseudo_stop(txt, has_next=(i < len(raw) - 1))
         if t2s is not None:
             txt = t2s(txt)
         if itn is not None:
@@ -2095,6 +2322,10 @@ def run_single(argv=None):
                          " omni=qwen3.8-omni-flash(OpenAI 兼容全模态转写,无时间戳)")
     ap.add_argument("--cloud-url", default=None,
                     help="filetrans 模式的音频公网 URL(仅此模式需要;本地文件用 3.1/3.0 即可)")
+    ap.add_argument("--cloud-chunked", action="store_true",
+                    help="cloud message + --diarize 时改回逐段上传(默认整文件一次上传,"
+                         "再按词级时间戳把文本归到本地说话人发言块);"
+                         "整文件结果疑似截断时程序会自动回退逐段,本开关用于强制逐段")
     ap.add_argument("--no-punc", action="store_true", help="aed 引擎不补标点(默认用 ct-punc 补)")
     ap.add_argument("--align-engine", choices=["auto", "fa-zh", "native"], default="auto",
                     help="字幕强制对齐后端: auto=有 Qwen3-ForcedAligner 就用它、否则回落 fa-zh(默认);"
@@ -2387,6 +2618,11 @@ def run_single(argv=None):
 
     def align_units(wav_paths, texts):
         """统一对齐入口：按当前后端产出与 fa-zh 同构的 aligns，失败返回 None"""
+        if not wav_paths:
+            # 云端整文件路径没有切出分段 wav（音频只上传一次），强制对齐无从下手。
+            # 该路径的字幕一律走云端字级时间戳，走到这里说明上游分支判断有问题，
+            # 明确跳过而不是让 fa-zh 拿 None 崩掉整份稿子。
+            return None
         if qwen_aligner is not None:
             return align_batch_qwen(qwen_aligner[0], qwen_aligner[1], wav_paths, texts,
                                     language=args.language)
@@ -2644,10 +2880,28 @@ def run_single(argv=None):
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="qwen_asr_seg_")).resolve()
     atexit.register(lambda d=tmp_dir: shutil.rmtree(d, ignore_errors=True))   # 分段 wav 随进程清理
-    unit_files = write_unit_wavs(audio, units, tmp_dir)
 
-    parsed = infer(unit_files,
-                   resume=(_make_resume(units) if not args.no_resume else None))
+    # ---- 云端整文件：音频只上传一次，词级时间戳回填到本地发言块 ----
+    # 逐段上传等于把本地 VAD/pyannote 的段边界原样搬到云端，一段一次 WebSocket 往返，
+    # 90 分钟会议实测上千段。整文件一次调用实测 63 分钟完整返回，文本口径与逐段一致
+    # （热词/繁转简/ITN/纠错走同一套后处理），本地分离只负责给说话人时间边界。
+    # 截断保护不通过时 parsed 为 None，回退原来的逐段上传。
+    parsed, unit_files = None, None
+    if use_cloud and args.cloud_model == "message" and not args.cloud_chunked:
+        cctx = {"key": load_dashscope_key(), "model": args.cloud_model,
+                "log": log, "hotwords": hotwords}
+        log(f"[4b] 云端整文件上传（{len(units)} 个发言块共 1 次请求；"
+            f"--cloud-chunked 可改回逐段）")
+        parsed = cloud_transcribe_whole_file(
+            src, units, cctx, t2s=t2s, matcher=matcher, itn=itn_fn,
+            duration_ms=len(audio) * 1000 // 16000)
+        if parsed is None:
+            print("[warn] 整文件结果未覆盖到音频末尾（疑似云端截断），回退逐段上传",
+                  file=sys.stderr)
+    if parsed is None:
+        unit_files = write_unit_wavs(audio, units, tmp_dir)
+        parsed = infer(unit_files,
+                       resume=(_make_resume(units) if not args.no_resume else None))
     punc = None; gc_cuda()   # 转写已完成,置 None 放开闭包 cell 引用
     if len(parsed) != len(units):  # 防御：任何引擎返回短列表都不能让 zip 静默截断
         print(f"[warn] 识别结果 {len(parsed)} 条 / 输入 {len(units)} 条，缺失段按空文本补齐",
@@ -2732,12 +2986,31 @@ def run_single(argv=None):
     log(f"[5] 转写完成 (累计 {time.time()-t0:.0f}s),结果:")
 
     lines = []
-    for u in units:
+    for u, p in zip(units, parsed):
         s_ms, e_ms = u["start_ms"], u["end_ms"]
         mm1, ss1 = divmod(s_ms // 1000, 60)
         mm2, ss2 = divmod(e_ms // 1000, 60)
         label = u["spk_name"] or f"说话人{u['spk']}"
         text = u["text"]
+        # 云端整文件带回块内句子时按句子出 lines 而不是整块一条：
+        # 同一人连说十几分钟，块会被 --max-unit 硬切成 60s 一段，块内不再分句，
+        # 成稿糊成一大片且定位不到中途内容。句子层让每条 line 自带精确时间。
+        sents = (p or {}).get("cloud_sents")
+        if sents:
+            # 只要云端给了句子边界就按句子出 lines，哪怕只有一句：
+            # 单句时句子起止比整块的 VAD 边界更精确（块边界含前后静音），
+            # 会议原文的 [分:秒] 时间戳因此更贴近真实开口时间。
+            print(f"{label} [{mm1:02d}:{ss1:02d}-{mm2:02d}:{ss2:02d}] {text}")
+            for sn in sents:
+                lines.append({"spk": u["spk"], "spk_name": u["spk_name"],
+                              "start_ms": int(sn["start_ms"]), "end_ms": int(sn["end_ms"]),
+                              "text": sn["text"], "language": u.get("language"),
+                              "sentence": True,
+                              **({"confidence": u["confidence"]}
+                                 if u.get("confidence") is not None else {}),
+                              **({"silent": True} if u.get("silent") else {}),
+                              **({"speech_confirmed": True} if u.get("speech_confirmed") else {})})
+            continue
         print(f"{label} [{mm1:02d}:{ss1:02d}-{mm2:02d}:{ss2:02d}] {text}")
         lines.append({"spk": u["spk"], "spk_name": u["spk_name"], "start_ms": s_ms, "end_ms": e_ms,
                       "text": text, "language": u.get("language"),
