@@ -494,7 +494,7 @@ def probe_audio_codec(video: Path) -> str:
 
 def asr_cache_name(threshold=None, diarize_engine=None, hotwords=None, names=None,
                    srt=False, engine=None, extra=None, tag=None, single=False,
-                   dict_hash=None, loudnorm=False) -> str:
+                   dict_hash=None, loudnorm=False, cloud_whole=False) -> str:
     """转写缓存文件名：任一影响识别文本的配置不同 → 缓存不同。
 
     识别引擎（qwen/aed）输出的文本不同，是缓存键的必需维度——漏掉它会让人以为换了引擎、
@@ -532,6 +532,13 @@ def asr_cache_name(threshold=None, diarize_engine=None, hotwords=None, names=Non
         parts.append("词典" + dict_hash)
     if extra:
         parts.append("扩展" + hashlib.sha256(" ".join(extra).encode("utf-8")).hexdigest()[:6])
+    if cloud_whole:
+        # 云端整文件 vs 逐段是两条文本口径不同的路径（句子按词级时间戳重切到发言块），
+        # 必须分开缓存；否则升级后命中旧的逐段结果，让人以为整文件没生效。
+        # 后缀数字是「整文件产出口径」的版本：v1=块级 lines（2026-12-03 之前），
+        # v2=句级 lines（每条带 sentence、时间收紧到真实开口）。旧 v1 缓存不带后缀，
+        # 加 v2 后缀即可让它们自然失配，无需升全局 SCHEMA_VERSION 去连累本地引擎。
+        parts.append("整文件v2")
     return "转写结果" + ("_" + "_".join(parts) if parts else "") + ".json"
 
 
@@ -764,11 +771,25 @@ def call_asr(vocals: Path, opts: dict, force: bool = False, tag: str = None):
             i += 2
         else:
             i += 1
+    # 云端整文件路径判定，必须与 qwen_asr 侧的分支条件一致，否则缓存键会与真实路径不符：
+    # 只对「cloud + 带说话人分离 + message 子模型 + 没显式要求逐段」生效。
+    # 主管线默认不传 --cloud-model，取 qwen_asr 的默认 auto；auto 在无 --cloud-url 时
+    # 就是 message（filetrans 只收公网 URL），故 auto 与 message 同等对待。
+    cloud_model = "auto"
+    if "--cloud-model" in key_extra:
+        idx = key_extra.index("--cloud-model")
+        if idx + 1 < len(key_extra):
+            cloud_model = key_extra[idx + 1]
+    if cloud_model == "auto" and "--cloud-url" in key_extra:
+        cloud_model = "filetrans"        # 与 qwen_asr 的 auto 解析规则一致
+    cloud_whole = (opts.get("engine") == "cloud" and not opts.get("no_diarize")
+                   and cloud_model == "message"
+                   and "--cloud-chunked" not in key_extra)
     cache_json = vocals.parent / asr_cache_name(
         opts.get("threshold"), opts.get("diarize_engine"), opts.get("hotwords"),
         opts.get("names"), bool(opts.get("srt")), opts.get("engine"), key_extra, tag,
         single=bool(opts.get("no_diarize")), dict_hash=opts.get("dict_hash"),
-        loudnorm=bool(opts.get("loudnorm")))
+        loudnorm=bool(opts.get("loudnorm")), cloud_whole=cloud_whole)
     source_fp = audio_fingerprint(vocals)
 
     def _need_srt(payload):
@@ -1895,6 +1916,9 @@ def main():
     ap.add_argument("--asr-extra", default=None,
                     help="其余 qwen_asr 参数原样透传（如 '--fuzzy --min-seg 300'）；"
                          "变更后自动用新缓存重转")
+    ap.add_argument("--cloud-chunked", action="store_true",
+                    help="云端识别改回逐段上传（默认仅上传一次整段音频，本地分离只定说话人边界）；"
+                         "整文件结果疑似截断时程序会自动回退，本开关用于强制逐段")
     ap.add_argument("--low-conf-mark", type=float, default=0.6,
                     help="会议原文里置信度低于此值(0-1)的段落行尾加【待校对】标记（默认 0.6；"
                          "置信度仅 AED/Qwen 引擎产出，云端与旧缓存缺字段不标记）。"
@@ -2052,6 +2076,9 @@ def main():
     if args.align_engine and args.align_engine != "auto":
         # 对齐后端只影响字幕，不进缓存键（否则换后端要重转），但补字幕通道要用
         extra += ["--align-engine", args.align_engine]
+    if args.cloud_chunked:
+        # 不进 SUBTITLE_ONLY_ARGS，自然进缓存键：逐段与整文件的文本口径不同，不能混用缓存
+        extra.append("--cloud-chunked")
     if args.asr_extra:
         extra += split_asr_extra(args.asr_extra)
     for bad in RESERVED_ASR_ARGS:

@@ -4,7 +4,7 @@
 运行：python scripts/test_cloud_units.py
 覆盖：_cloud_hotword_vocab 即时词表 / cloud_post 退避重试 / _cloud_message_seg 解析与字级
       时间戳展开 / _cloud_omni_seg 请求体与文本提取 / cloud_transcribe_batch 保序与后处理链 /
-      load_dashscope_key 取值优先级与无密钥友好退出。
+      load_dashscope_key 取值优先级与无密钥友好退出 / 整文件词级归属与截断保护。
 """
 import os
 import sys
@@ -17,7 +17,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import qwen_asr
 from qwen_asr import (_cloud_hotword_vocab, _cloud_message_seg, _cloud_omni_seg,
-                      cloud_transcribe_batch, load_dashscope_key)
+                      cloud_transcribe_batch, load_dashscope_key,
+                      cloud_word_items, assign_words_to_units, whole_file_coverage_ok,
+                      cloud_transcribe_whole_file, drop_trailing_pseudo_stop)
 
 fails = []
 
@@ -309,7 +311,158 @@ finally:
         os.environ["DASHSCOPE_API_KEY"] = _saved_env
     qwen_asr.time = _real_time
 
-print("[7] write_unit_wavs 边界钳制（越界段会让云端整批失败）")
+print("[7] 整文件模式：词级归属 / 跨说话人切分 / 截断保护")
+
+# 业务规则 1：整文件上传后，云端句子边界与本地说话人边界无关，一个句子常横跨两人，
+# 必须降到词级按时间重新归块，否则一句话会被整段判给一个人。
+_items = cloud_word_items([
+    {"text": "甲乙丙丁",
+     "words": [{"text": "甲", "begin_time": 0, "end_time": 500},
+               {"text": "乙", "begin_time": 500, "end_time": 900},
+               {"text": "丙", "begin_time": 900, "end_time": 1400},
+               {"text": "丁", "begin_time": 1400, "end_time": 1800}]},
+])
+check("word_items 按时间排序", [it["text"] for it in _items] == ["甲", "乙", "丙", "丁"],
+      _items)
+# 说话人边界 1000ms：甲、乙归块0，丙、丁归块1
+_units = [{"start_ms": 0, "end_ms": 1000}, {"start_ms": 1000, "end_ms": 2000}]
+_slots = assign_words_to_units(_items, _units)
+check("跨说话人句子按词拆开", [_slots[0]["text"], _slots[1]["text"]] == ["甲乙", "丙丁"],
+      [_slots[0]["text"], _slots[1]["text"]])
+check("块内时间戳相对块起点",
+      _slots[1]["ts"] == [[-100, 400], [400, 800]],
+      _slots[1]["ts"])
+
+# 业务规则 2：标点单独存在 words.punctuation 里，拼文本时必须带上，否则整份稿子没有标点。
+_items2 = cloud_word_items([
+    {"text": "好的，走。",
+     "words": [{"text": "好的", "begin_time": 0, "end_time": 600, "punctuation": "，"},
+               {"text": "走", "begin_time": 600, "end_time": 900, "punctuation": "。"}]},
+])
+_slots2 = assign_words_to_units(_items2, [{"start_ms": 0, "end_ms": 1000}])
+check("标点拼回文本", _slots2[0]["text"] == "好的，走。", _slots2[0]["text"])
+check("标点不占时间戳", len(_slots2[0]["ts"]) == 3, len(_slots2[0]["ts"]))
+
+# 业务规则 3：词落在发言块的静音间隙里（与任何块都不重叠）不能丢，归给最近的块。
+_items3 = cloud_word_items([
+    {"text": "间隙词",
+     "words": [{"text": "间隙词", "begin_time": 1200, "end_time": 1600}]},
+])
+_units3 = [{"start_ms": 0, "end_ms": 1000}, {"start_ms": 2000, "end_ms": 3000}]
+_slots3 = assign_words_to_units(_items3, _units3)
+check("间隙词归最近块", _slots3[0]["text"] == "间隙词" and _slots3[1]["text"] == "",
+      [_slots3[0]["text"], _slots3[1]["text"]])
+# 块0 起点 0，词 1200–1600 均分给 3 个字符
+check("间隙词时间戳按块起点换算", _slots3[0]["ts"] == [[1200, 1333], [1333, 1466], [1466, 1600]],
+      _slots3[0]["ts"])
+
+# 业务规则 4：重叠时归给重叠量最大的块，一条词只记一次。
+_items4 = cloud_word_items([
+    {"text": "很长一段",
+     "words": [{"text": "很长一段", "begin_time": 800, "end_time": 1600}]},
+])
+_units4 = [{"start_ms": 0, "end_ms": 1000}, {"start_ms": 1000, "end_ms": 2000}]
+_slots4 = assign_words_to_units(_items4, _units4)
+check("重叠给重叠量大的块", _slots4[1]["text"] == "很长一段" and _slots4[0]["text"] == "",
+      [_slots4[0]["text"], _slots4[1]["text"]])
+
+# 业务规则 5：结果覆盖不到音频末尾 80% 判为截断，绝不交半份稿子。
+_long = cloud_word_items([
+    {"text": "前半",
+     "words": [{"text": "前半", "begin_time": 0, "end_time": 50000}]},
+])
+check("覆盖 50% 判截断", not whole_file_coverage_ok(_long, 100000), "should be False")
+check("覆盖 90% 判完整",
+      whole_file_coverage_ok(cloud_word_items([
+          {"text": "x", "words": [{"text": "x", "begin_time": 0, "end_time": 90000}]}]),
+          100000))
+check("空结果判不可用", not whole_file_coverage_ok([], 100000))
+check("时长为 0 判不可用", not whole_file_coverage_ok(_long, 0))
+
+# 业务规则 6：某句只回 text 不回 words 时整文件模式不可用——那句文本无处安放，
+# 宁可回退逐段上传，也不能静默丢句。
+_saved_sents = qwen_asr._cloud_message_sentences
+try:
+    qwen_asr._cloud_message_sentences = lambda p, c: [{"text": "无词句", "words": []}]
+    r = cloud_transcribe_whole_file("x.wav", [{"start_ms": 0, "end_ms": 1000}],
+                                    {"key": "k", "model": "message", "log": lambda m: None},
+                                    duration_ms=1000)
+    check("缺 words 的句回退(None)", r is None, r)
+
+    qwen_asr._cloud_message_sentences = lambda p, c: [
+        {"text": "好", "words": [{"text": "好", "begin_time": 0, "end_time": 900}]}]
+    r = cloud_transcribe_whole_file("x.wav", [{"start_ms": 0, "end_ms": 1000}],
+                                    {"key": "k", "model": "message", "log": lambda m: None},
+                                    duration_ms=1000)
+    check("正常整文件返回 parsed", r and r[0]["transcription"] == "好", r)
+    check("整文件带 cloud_words", r and r[0].get("cloud_words") == [[0, 900]], r)
+
+    # 后处理链必须与逐段路径一致（热词已在上传层，这里验本地三层）
+    _saved_sents = qwen_asr._cloud_message_sentences
+    qwen_asr._cloud_message_sentences = lambda p, c: [
+        {"text": "x", "words": [{"text": "x", "begin_time": 0, "end_time": 900}]}]
+    try:
+        r = cloud_transcribe_whole_file(
+            "x.wav", [{"start_ms": 0, "end_ms": 1000}],
+            {"key": "k", "model": "message", "log": lambda m: None},
+            t2s=lambda s: s + "T", itn=lambda s: s + "I", matcher=_Matcher(),
+            duration_ms=1000)
+        check("整文件后处理链 t2s→itn→replace", r[0]["transcription"] == "XTI",
+              r[0]["transcription"])
+    finally:
+        qwen_asr._cloud_message_sentences = _saved_sents
+finally:
+    qwen_asr._cloud_message_sentences = _saved_sents
+
+print("[8] 块内句子分割（云端 sentence_end 边界）")
+
+# 业务规则：同一人连说十几分钟时块会被 --max-unit 硬切、块内又不再分句，成稿糊成一片。
+# 句子层按云端 sentence_end 切，每条自带词的真实绝对时间。
+_sents_in = [
+    {"text": "第一句。", "sentence_end": True,
+     "words": [{"text": "第一句", "begin_time": 0, "end_time": 800, "punctuation": "。"}]},
+    {"text": "第二句。", "sentence_end": True,
+     "words": [{"text": "第二句", "begin_time": 2000, "end_time": 2800, "punctuation": "。"}]},
+]
+_items_s = cloud_word_items(_sents_in)
+check("sent_end 只标在末词", [it["sent_end"] for it in _items_s] == [True, True], _items_s)
+slots_s = assign_words_to_units(_items_s, [{"start_ms": 0, "end_ms": 3000}])
+check("块内切出两句", len(slots_s[0]["sents"]) == 2, slots_s[0]["sents"])
+check("句子各有自己的绝对时间",
+      [(s["start_ms"], s["end_ms"]) for s in slots_s[0]["sents"]] == [(0, 800), (2000, 2800)],
+      slots_s[0]["sents"])
+check("句子文本带标点",
+      [s["text"] for s in slots_s[0]["sents"]] == ["第一句。", "第二句。"], slots_s[0]["sents"])
+
+# 业务规则：说话人切换时，即使云端没给 sent_end 也不能把两人的话并成一句——由
+# assign_words_to_units 的块归属保证，跨块天然分开。
+_two = cloud_word_items([
+    {"text": "甲说", "sentence_end": False,
+     "words": [{"text": "甲说", "begin_time": 0, "end_time": 800}]},
+    {"text": "乙说。", "sentence_end": True,
+     "words": [{"text": "乙说", "begin_time": 1500, "end_time": 2300, "punctuation": "。"}]},
+])
+_sl = assign_words_to_units(_two, [{"start_ms": 0, "end_ms": 1000},
+                                   {"start_ms": 1000, "end_ms": 3000}])
+check("跨说话人不合并句子", len(_sl[0]["sents"]) == 1 and len(_sl[1]["sents"]) == 1,
+      [len(_sl[0]["sents"]), len(_sl[1]["sents"])])
+
+print("[9] 段边界伪标点防护（逐段上传专用）")
+
+# 业务规则：逐段上传时每段是独立请求，模型看不到下文会把半句硬补「。」。
+# 只在「后面还有段 + 全段只有末尾一个句末标点」时摘掉。
+check("非末段的半句伪标点被摘", drop_trailing_pseudo_stop("我今天想说的是。", True) == "我今天想说的是")
+check("末段保留真句末", drop_trailing_pseudo_stop("我今天想说的是。", False) == "我今天想说的是。")
+check("段内已收过句则保留",
+      drop_trailing_pseudo_stop("先这样。然后呢。", True) == "先这样。然后呢。")
+check("无句末标点原样返回", drop_trailing_pseudo_stop("没有标点", True) == "没有标点")
+check("问号感叹号同样处理", drop_trailing_pseudo_stop("真的吗？", True) == "真的吗")
+check("只有标点时不摘空", drop_trailing_pseudo_stop("。", True) == "。")
+check("英文句点不在 HARD_STOP 内，原样保留",
+      drop_trailing_pseudo_stop("I was going to.", True) == "I was going to.")
+check("空串不崩", drop_trailing_pseudo_stop("", True) == "")
+
+print("[10] write_unit_wavs 边界钳制（越界段会让云端整批失败）")
 
 # 业务规则：切给云端的每个 wav 都必须 ≥10ms 有效音频。pyannote 会给出越过音频末尾的
 # 回合（实测 614.9s 素材出现 614.956–614.973s 的段），越界切片写出 0 帧 wav，
