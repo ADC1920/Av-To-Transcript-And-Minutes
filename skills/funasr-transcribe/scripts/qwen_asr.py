@@ -1653,14 +1653,25 @@ def qwen_transcribe_oom_safe(audio_paths, infer, log, batch_no=None, total_batch
     拆批是有损的：同一批内音轨会被 padding 到最长块再一并前向，拆半后每半按自己的
     最长块 padding，显存峰值大致减半。结果按原顺序拼回，与不拆时一致。
     """
-    import torch
+    # torch 按需导入：本函数是纯控制流，OOM 判定靠异常消息也能做（"out of memory"），
+    # 没有 torch 的环境（CI 的 offline job 只装 numpy）要能导入并测试它。
+    # 顶层 import 会让整个模块在该环境下 import 就崩，掩盖后面所有用例。
+    try:
+        import torch
+    except ImportError:
+        torch = None
+
+    oom_types = (RuntimeError,)
+    if torch is not None:
+        oom_types = (torch.cuda.OutOfMemoryError, RuntimeError)
     try:
         return infer(audio_paths)
-    except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
+    except oom_types as exc:
         # RuntimeError 也接：部分 torch 版本把 CUDA OOM 包成普通 RuntimeError，
         # 消息里含 "out of memory"。非显存类 RuntimeError 会原样抛回。
         msg = str(exc).lower()
-        is_oom = isinstance(exc, torch.cuda.OutOfMemoryError) or "out of memory" in msg
+        is_oom = (torch is not None and isinstance(exc, torch.cuda.OutOfMemoryError)) \
+            or "out of memory" in msg
         if not is_oom:
             raise
         if depth >= max_depth:
@@ -1668,7 +1679,8 @@ def qwen_transcribe_oom_safe(audio_paths, infer, log, batch_no=None, total_batch
                 f"显存不足且已拆到单块仍失败（深度 {depth}）：{exc}\n"
                 f"建议改用 --asr-engine cloud，或加 --asr-extra \"--max-unit 20000\" "
                 f"把单块上限压到 20 秒后重跑") from exc
-        torch.cuda.empty_cache()
+        if torch is not None:
+            torch.cuda.empty_cache()
         where = f"批 {batch_no}/{total_batches}" if batch_no else "当前批"
         if len(audio_paths) <= 1:
             log(f"[warn] {where} 单块仍显存不足，无法再拆，直接报错")
