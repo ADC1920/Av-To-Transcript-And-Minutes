@@ -64,6 +64,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -195,6 +196,38 @@ def warn_low_vram(need_mb: int = 4600) -> None:
               f"可先停掉其它占卡程序，或用 --no-separate 省下 Demucs 那一份", file=sys.stderr)
 
 
+def prune_cache_dir(out_dir: Path, max_age_days: float = None,
+                    max_size: str = None) -> int:
+    """按年龄/容量清理输出目录里的中间件。返回进程退出码（0 成功，1 参数错）。
+
+    实现放在 tools/prune_cache.py，这里只做 CLI 到库的桥接：淘汰规则（哪些文件
+    可删、年龄与容量怎么取并集）有独立单测，写在管线里就会让 2300 行的主文件
+    继续膨胀。
+
+    淘汰永远不碰成稿：可删清单是文件名白名单（人声/转写缓存），
+    会议原文/转写文稿/会议纪要一类成稿不在其中。
+    """
+    tool = SCRIPT_DIR / "tools" / "prune_cache.py"
+    if not tool.is_file():
+        print("[提示] 找不到 tools/prune_cache.py，跳过缓存清理", file=sys.stderr)
+        return 0
+    cmd = [sys.executable, str(tool), str(out_dir)]
+    if max_age_days is not None:
+        cmd += ["--max-age", str(max_age_days)]
+    if max_size:
+        cmd += ["--max-size", str(max_size)]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", check=False, env=child_env(), shell=False)
+        for line in ((proc.stdout or "") + (proc.stderr or "")).strip().splitlines():
+            if line.strip():
+                print(line.strip())
+        return 0 if proc.returncode == 0 else 1
+    except OSError as exc:
+        print(f"[提示] 缓存清理未执行（{type(exc).__name__}），继续转写", file=sys.stderr)
+        return 0
+
+
 def clean_intermediates(stem_dir: Path) -> list:
     """--clean：删掉分离与转写的中间件，只留成稿（转写文稿/会议原文的 md、docx、srt）。
     拆轨产物（无声视频/完整音轨）与用户素材不动——它们是可以复用的分流件。"""
@@ -256,6 +289,26 @@ def flatten_outputs(stem_dir: Path, media: Path, out_stem: str) -> None:
         print(f"[平铺] {media.stem}：成稿已移入素材目录 → {', '.join(moved)}")
 
 
+_DEGRADED_SEEN = set()
+
+
+def _degraded(what: str, exc: Exception) -> None:
+    """记录一次「能力降级」：功能还能继续，但某条路径没走成。
+
+    为什么统一成一个口子：探测类函数（音量、信噪比、pyannote 可用性）失败时返回
+    None/False 是对的——它们本就是可选增强，失败不该中断转写。但此前异常类型被
+    完全吞掉，出问题时用户只看到「没有这个能力」，看不出是缺包、文件坏了还是参数
+    不对（2026-12-05 CI 那个 docx 用例崩整个文件，就是同一类静默模式的变体）。
+
+    同一 (能力, 异常类型) 只报一次：批量跑几十个素材时逐条打印会淹没真正的告警。
+    """
+    key = (what, type(exc).__name__)
+    if key in _DEGRADED_SEEN:
+        return
+    _DEGRADED_SEEN.add(key)
+    print(f"[降级] {what}：{type(exc).__name__}: {exc}", file=sys.stderr)
+
+
 def wav_rms_db(path: Path):
     """读 wav 算整体 RMS（dBFS）；读不到或空文件返回 None"""
     try:
@@ -267,7 +320,8 @@ def wav_rms_db(path: Path):
         mono = data.mean(axis=1)
         rms = float(np.sqrt((mono ** 2).mean()))
         return 20 * math.log10(max(rms, 1e-9))
-    except Exception:
+    except Exception as exc:
+        _degraded("整体音量探测", exc)
         return None
 
 
@@ -293,7 +347,8 @@ def estimate_snr_db(path: Path):
         speech = float(np.percentile(rms, 90))
         noise = float(np.percentile(rms, 10))
         return 20 * math.log10(max(speech, 1e-9) / max(noise, 1e-9))
-    except Exception:
+    except Exception as exc:
+        _degraded("信噪比估算", exc)
         return None
 
 
@@ -325,7 +380,8 @@ def measure_loudness(path: Path):
         speech_rms = float(np.percentile(rms, 90))
         to_db = lambda v: 20 * math.log10(max(v, 1e-9))
         return to_db(peak), to_db(speech_rms)
-    except Exception:
+    except Exception as exc:
+        _degraded("峰值与语音电平探测", exc)
         return None
 
 
@@ -468,7 +524,8 @@ def pyannote_available() -> bool:
         # 遥测出厂默认开启并上报 otel.pyannote.ai，与本项目「完全离线」承诺冲突。
         os.environ.setdefault("PYANNOTE_METRICS_ENABLED", "0")
         import pyannote.audio  # noqa: F401  只在探测，真正加载在 qwen_asr 侧
-    except Exception:
+    except Exception as exc:
+        _degraded("pyannote 可用性探测", exc)
         return False
     return True
 
@@ -650,11 +707,21 @@ class AsrWorker:
     这里拉起一个 worker 用 stdin/stdout 传 JSON 任务，模型在进程内常驻。
 
     worker 不可用时（崩溃、超时、协议不符）由调用方回退到逐文件子进程，
-    保证这次优化最坏情况等价于改造前，不会引入新的失败面。"""
+    保证这次优化最坏情况等价于改造前，不会引入新的失败面。
 
-    def __init__(self, script: Path, verbose: bool = False):
+    读应答必须带超时：worker 崩溃时 readline() 会立刻返回空串，但**卡死不等于崩溃**
+    ——模型 hang、CUDA 设备丢失、进程被系统挂起时 poll() 仍是 None，readline() 永久
+    阻塞，整批任务无声挂住且没有任何日志（2026-12-05 排查确认）。超时后 kill worker
+    并标记 broken，让调用方回退逐文件重跑这一份。"""
+
+    # 超时系数：转写慢于实时 3 倍即判卡死。111 分钟素材在 8GB 卡上实测约 10 分钟
+    # （约 0.1 倍实时），60 倍余量足够覆盖模型加载与长块；真正卡死时不会跑满。
+    TIMEOUT_PER_AUDIO_SEC = 3.0
+
+    def __init__(self, script: Path, verbose: bool = False, timeout_s: float = None):
         self.script = script
         self.verbose = verbose
+        self.timeout_s = timeout_s          # None = 按素材时长自适应
         self.proc = None
         self.broken = False
         self.jobs = 0
@@ -676,6 +743,30 @@ class AsrWorker:
             self.proc = None
         return self.proc
 
+    def _readline_timeout(self, proc, timeout_s):
+        """带超时读一行。返回 (line, timed_out)。
+
+        为什么用线程而不是 select：Windows 上 select 只对 socket 有效，管道不支持。
+        线程读的代价是超时后该线程仍在阻塞——但它只持有一个已经将被 kill 的进程的
+        管道，kill 后 readline 立即返回，线程随之退出，不会泄漏。
+        """
+        box = {}
+
+        def _reader():
+            try:
+                box["line"] = proc.stdout.readline()
+            except Exception as exc:          # 管道被 kill 时可能抛各类 OSError
+                box["error"] = exc
+
+        t = threading.Thread(target=_reader, daemon=True)
+        t.start()
+        t.join(timeout_s)
+        if t.is_alive():
+            return None, True
+        if "error" in box:
+            return None, False
+        return box.get("line"), False
+
     def run(self, audio: Path, argv: list):
         """执行一次转写；返回 (ok, error, stdout)。worker 不可用时返回 None 交给调用方回退。"""
         proc = self._start()
@@ -689,7 +780,25 @@ class AsrWorker:
         except (BrokenPipeError, OSError):
             self.broken = True
             return None
-        line = proc.stdout.readline()
+
+        timeout_s = self.timeout_s
+        if timeout_s is None:
+            try:
+                import soundfile as sf
+                dur = float(sf.info(str(audio)).duration)
+            except Exception as exc:
+                _degraded("素材时长读取（超时估算按 10 分钟兜底）", exc)
+                dur = 600.0
+            timeout_s = max(120.0, dur * self.TIMEOUT_PER_AUDIO_SEC)
+
+        line, timed_out = self._readline_timeout(proc, timeout_s)
+        if timed_out:
+            # 卡死与崩溃必须都标记 broken 并 kill：留着这个进程下次还会再挂一次
+            print(f"[提示] 常驻转写进程 {timeout_s:.0f}s 无应答（疑似卡死），"
+                  f"已终止，本份回退逐文件模式", file=sys.stderr)
+            self._kill()
+            self.broken = True
+            return None
         if not line:
             # worker 在任务中途死掉：标记不可用，让调用方回退重跑这一份
             print("[提示] 常驻转写进程已退出，本份回退逐文件模式", file=sys.stderr)
@@ -703,6 +812,20 @@ class AsrWorker:
         self.jobs += 1
         return bool(resp.get("ok")), resp.get("error"), resp.get("stdout") or ""
 
+    def _kill(self):
+        """强杀 worker 并清空引用。与 close 的区别：close 是优雅退出，这是异常路径。"""
+        proc, self.proc = self.proc, None
+        if proc is None:
+            return
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+
     def close(self):
         if self.proc is None:
             return
@@ -711,12 +834,9 @@ class AsrWorker:
             self.proc.stdin.flush()
             self.proc.wait(timeout=10)
         except Exception:
-            try:
-                self.proc.kill()
-            except Exception:
-                pass
+            pass
         finally:
-            self.proc = None
+            self._kill()
 
 
 _worker = None
@@ -2016,6 +2136,14 @@ def main():
     ap.add_argument("--clean", action="store_true",
                     help="完成后删除中间件（人声/背景音/转写用 wav 与转写缓存 json），"
                          "只留成稿 md/docx/srt；拆轨产物保留")
+    ap.add_argument("--cache-max-age", type=float, default=None, metavar="DAYS",
+                    help="启动时先清理输出目录里超过 N 天的中间件（缓存与分离音频）；"
+                         "只影响重跑成本，不影响正确性。成稿永不删")
+    ap.add_argument("--cache-max-size", default=None, metavar="SIZE",
+                    help="启动时把中间件总量压到 SIZE 以内（如 20G），最旧优先；"
+                         "与 --cache-max-age 可同时用，取并集")
+    ap.add_argument("--prune-cache", action="store_true",
+                    help="只清缓存不转写：按 --cache-max-age / --cache-max-size 清理后退出")
     ap.add_argument("--flat", action="store_true",
                     help="平铺输出：成稿直接放到素材同目录，并删除工作子目录"
                          "（含中间件、md 底稿、.demucs_model 标记与拆轨产物）")
@@ -2059,6 +2187,16 @@ def main():
             passthrough.append(tok)
         return watch_dir(Path(args.watch), passthrough)
 
+    # --prune-cache 是纯维护动作：只清缓存不转写，不要求给素材，用 -o 指定输出目录。
+    if getattr(args, "prune_cache", False):
+        if args.cache_max_age is None and not args.cache_max_size:
+            ap.error("--prune-cache 需要同时给 --cache-max-age 或 --cache-max-size")
+        target = Path(args.output) if args.output else (
+            Path(args.input).parent / "separated_out" if args.input else None)
+        if target is None:
+            ap.error("--prune-cache 需要 -o <输出目录> 或一个素材路径用于推断输出目录")
+        return prune_cache_dir(target, args.cache_max_age, args.cache_max_size)
+
     if not args.input:
         ap.error("缺少输入：请给出文件/文件夹，或用 --watch DIR 进入监视模式")
     src = Path(args.input)
@@ -2067,6 +2205,11 @@ def main():
         return EXIT_INPUT_MISSING
     out_dir = Path(args.output) if args.output else (
         src.parent / "separated_out" if src.is_file() else src / "separated_out")
+
+    # 缓存淘汰放在最前：先腾出空间再干活，避免长素材跑到一半才发现盘满。
+    if args.cache_max_age is not None or args.cache_max_size:
+        prune_cache_dir(out_dir, args.cache_max_age, args.cache_max_size)
+
     if src.is_file():
         if src.suffix.lower() not in MEDIA_EXTS:
             emit_error(args.json_out, EXIT_USAGE, f"不支持的文件类型：{src.suffix}")

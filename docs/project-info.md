@@ -171,6 +171,8 @@ torch.stack([torch.log_softmax(sc.float(), -1) for sc in gen.scores])   # 每个
 
 **更实际的选择**：长素材（>500 块）直接走 `--asr-engine cloud`。message 通道整文件上传，本地不占显存；实测 837 块、689 秒跑完，无截断回退。音频会上传云端，涉密素材不适用。
 
+**已加自动防护（2026-12-05）**：`qwen_transcribe_oom_safe` 捕获 OOM 后把批拆半重试，深度上限 3 层；单块仍装不下时抛可读错误并给出两条建议（改云端 / 压 `--max-unit`）。与 AED 的差异在信号——AED 内部吞异常、OOM 表现为整批空文本，Qwen 直接抛异常，所以 Qwen 侧抓异常而非判空。非 OOM 的 `RuntimeError` 原样抛回，不被误判。
+
 **别把 pyannote 的占用当成泄漏**：云端识别时本机仍在跑 pyannote 分离，GPU 显存 2.3 GB、利用率 100% 是正常工作中，分离完成会自动 `gc_cuda()` 释放。此时终止等于让已完成的分块作废。
 
 ## torchcodec 冲突的规避方式

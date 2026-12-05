@@ -1638,6 +1638,65 @@ def aed_transcribe_oom_safe(model, audio_paths, ctx, depth=0):
     return ra + rb
 
 
+def qwen_transcribe_oom_safe(audio_paths, infer, log, batch_no=None, total_batches=None,
+                             depth=0, max_depth=3):
+    """Qwen 转写的显存兜底：OOM 时把批拆半重试，单块仍 OOM 则给出可读结论。
+
+    与 AED 的差异在信号：AED 内部吞异常、OOM 表现为整批返回空文本；
+    Qwen 分支直接抛 torch.cuda.OutOfMemoryError，所以这里抓异常而不是判空。
+
+    为什么必须做这一层：Qwen3-ASR 的置信度计算会为每个生成步保留完整词汇分布
+    （`torch.stack([log_softmax(sc.float(), -1) for sc in gen.scores])`），
+    批内 8 块 × 最长块 token 数 × 151936 词表 × 4B，8GB 卡上跑长素材必炸。
+    2026-12-05 实测 111 分钟 / 1013 块素材在识别第 3 批后 OOM，整个任务白跑。
+
+    拆批是有损的：同一批内音轨会被 padding 到最长块再一并前向，拆半后每半按自己的
+    最长块 padding，显存峰值大致减半。结果按原顺序拼回，与不拆时一致。
+    """
+    # torch 按需导入：本函数是纯控制流，OOM 判定靠异常消息也能做（"out of memory"），
+    # 没有 torch 的环境（CI 的 offline job 只装 numpy）要能导入并测试它。
+    # 顶层 import 会让整个模块在该环境下 import 就崩，掩盖后面所有用例。
+    try:
+        import torch
+    except ImportError:
+        torch = None
+
+    oom_types = (RuntimeError,)
+    if torch is not None:
+        oom_types = (torch.cuda.OutOfMemoryError, RuntimeError)
+    try:
+        return infer(audio_paths)
+    except oom_types as exc:
+        # RuntimeError 也接：部分 torch 版本把 CUDA OOM 包成普通 RuntimeError，
+        # 消息里含 "out of memory"。非显存类 RuntimeError 会原样抛回。
+        msg = str(exc).lower()
+        is_oom = (torch is not None and isinstance(exc, torch.cuda.OutOfMemoryError)) \
+            or "out of memory" in msg
+        if not is_oom:
+            raise
+        if depth >= max_depth:
+            raise RuntimeError(
+                f"显存不足且已拆到单块仍失败（深度 {depth}）：{exc}\n"
+                f"建议改用 --asr-engine cloud，或加 --asr-extra \"--max-unit 20000\" "
+                f"把单块上限压到 20 秒后重跑") from exc
+        if torch is not None:
+            torch.cuda.empty_cache()
+        where = f"批 {batch_no}/{total_batches}" if batch_no else "当前批"
+        if len(audio_paths) <= 1:
+            log(f"[warn] {where} 单块仍显存不足，无法再拆，直接报错")
+            raise RuntimeError(
+                f"显存不足：单个发言块就装不下（{exc}）。"
+                f"该块过长，建议加 --asr-extra \"--max-unit 20000\" 重跑") from exc
+        mid = len(audio_paths) // 2
+        log(f"[warn] {where} 显存不足，拆成 {mid} + {len(audio_paths) - mid} 两块重试"
+            f"（深度 {depth + 1}）")
+        left = qwen_transcribe_oom_safe(audio_paths[:mid], infer, log,
+                                        depth=depth + 1, max_depth=max_depth)
+        right = qwen_transcribe_oom_safe(audio_paths[mid:], infer, log,
+                                         depth=depth + 1, max_depth=max_depth)
+        return list(left) + list(right)
+
+
 def absorb_tiny_clusters(embeddings, labels, segments, max_cluster_ms=5000, min_share=0.02):
     """把总时长过短的小簇并入声纹最相似的大簇（消除碎段形成的假说话人）。
     背景：数百毫秒级碎段的声纹嵌入不稳定，聚类时易自成簇（实测 23 分钟单人口播
@@ -2668,9 +2727,13 @@ def run_single(argv=None):
                     log(f"[2c] 断点续跑: 批 {bi + 1}/{len(batches)} 复用已完成结果（{len(done)} 段）")
                     out.extend(done)
                     continue
-                results = transcribe_batch(model, processor, chunk, args.language,
-                                           hotwords, args.max_new_tokens, t2s=t2s, matcher=matcher,
-                                           punc=punc, engine=args.engine, itn=itn_fn)
+                results = qwen_transcribe_oom_safe(
+                    chunk,
+                    lambda c: transcribe_batch(
+                        model, processor, c, args.language,
+                        hotwords, args.max_new_tokens, t2s=t2s, matcher=matcher,
+                        punc=punc, engine=args.engine, itn=itn_fn),
+                    log, batch_no=bi + 1, total_batches=len(batches))
                 if resume is not None and resume.ok:
                     resume.save_batch(bi, results)
                 out.extend(results)
