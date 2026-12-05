@@ -699,162 +699,29 @@ def _align_srt_only(vocals: Path, cache_json: Path, opts: dict):
     return payload
 
 
-class AsrWorker:
-    """常驻 ASR 子进程：一次加载模型，批量素材复用。
+# AsrWorker 的实现移到 tools/asr_worker.py：那段逻辑（拉起子进程 / 按行收发 JSON /
+# 超时与回退）与识别引擎无关，任何「一次加载、多次调用」的子进程协议都适用。
+# 环境构造与降级日志由这里注入，模块本身不反向依赖主管线。
+sys.path.insert(0, str(SCRIPT_DIR / "tools"))
+from asr_worker import AsrWorker, WorkerPool  # noqa: E402
 
-    改造前每个素材起一个 qwen_asr 子进程，每次都重载主引擎（Qwen3-ASR 3.8GB）。
-    批量 N 个素材即 N 次加载，而加载耗时与显存占用都与素材数无关，纯属重复支出。
-    这里拉起一个 worker 用 stdin/stdout 传 JSON 任务，模型在进程内常驻。
-
-    worker 不可用时（崩溃、超时、协议不符）由调用方回退到逐文件子进程，
-    保证这次优化最坏情况等价于改造前，不会引入新的失败面。
-
-    读应答必须带超时：worker 崩溃时 readline() 会立刻返回空串，但**卡死不等于崩溃**
-    ——模型 hang、CUDA 设备丢失、进程被系统挂起时 poll() 仍是 None，readline() 永久
-    阻塞，整批任务无声挂住且没有任何日志（2026-12-05 排查确认）。超时后 kill worker
-    并标记 broken，让调用方回退逐文件重跑这一份。"""
-
-    # 超时系数：转写慢于实时 3 倍即判卡死。111 分钟素材在 8GB 卡上实测约 10 分钟
-    # （约 0.1 倍实时），60 倍余量足够覆盖模型加载与长块；真正卡死时不会跑满。
-    TIMEOUT_PER_AUDIO_SEC = 3.0
-
-    def __init__(self, script: Path, verbose: bool = False, timeout_s: float = None):
-        self.script = script
-        self.verbose = verbose
-        self.timeout_s = timeout_s          # None = 按素材时长自适应
-        self.proc = None
-        self.broken = False
-        self.jobs = 0
-
-    def _start(self):
-        if self.proc is not None or self.broken:
-            return self.proc
-        try:
-            # stderr 直接继承父进程：worker 的进度/告警/引擎加载日志要进终端与 run.log，
-            # 只有协议应答走 stdout 管道（stdout 是协议通道，混入日志会解析失败）
-            self.proc = subprocess.Popen(
-                [sys.executable, str(self.script), "--worker"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                text=True, encoding="utf-8", errors="replace",
-                env=child_env(), bufsize=1)
-        except OSError as e:
-            print(f"[提示] 常驻转写进程启动失败，回退逐文件模式：{e}", file=sys.stderr)
-            self.broken = True
-            self.proc = None
-        return self.proc
-
-    def _readline_timeout(self, proc, timeout_s):
-        """带超时读一行。返回 (line, timed_out)。
-
-        为什么用线程而不是 select：Windows 上 select 只对 socket 有效，管道不支持。
-        线程读的代价是超时后该线程仍在阻塞——但它只持有一个已经将被 kill 的进程的
-        管道，kill 后 readline 立即返回，线程随之退出，不会泄漏。
-        """
-        box = {}
-
-        def _reader():
-            try:
-                box["line"] = proc.stdout.readline()
-            except Exception as exc:          # 管道被 kill 时可能抛各类 OSError
-                box["error"] = exc
-
-        t = threading.Thread(target=_reader, daemon=True)
-        t.start()
-        t.join(timeout_s)
-        if t.is_alive():
-            return None, True
-        if "error" in box:
-            return None, False
-        return box.get("line"), False
-
-    def run(self, audio: Path, argv: list):
-        """执行一次转写；返回 (ok, error, stdout)。worker 不可用时返回 None 交给调用方回退。"""
-        proc = self._start()
-        if proc is None or proc.poll() is not None:
-            self.broken = True
-            return None
-        try:
-            proc.stdin.write(json.dumps({"audio": str(audio), "args": argv},
-                                        ensure_ascii=False) + "\n")
-            proc.stdin.flush()
-        except (BrokenPipeError, OSError):
-            self.broken = True
-            return None
-
-        timeout_s = self.timeout_s
-        if timeout_s is None:
-            try:
-                import soundfile as sf
-                dur = float(sf.info(str(audio)).duration)
-            except Exception as exc:
-                _degraded("素材时长读取（超时估算按 10 分钟兜底）", exc)
-                dur = 600.0
-            timeout_s = max(120.0, dur * self.TIMEOUT_PER_AUDIO_SEC)
-
-        line, timed_out = self._readline_timeout(proc, timeout_s)
-        if timed_out:
-            # 卡死与崩溃必须都标记 broken 并 kill：留着这个进程下次还会再挂一次
-            print(f"[提示] 常驻转写进程 {timeout_s:.0f}s 无应答（疑似卡死），"
-                  f"已终止，本份回退逐文件模式", file=sys.stderr)
-            self._kill()
-            self.broken = True
-            return None
-        if not line:
-            # worker 在任务中途死掉：标记不可用，让调用方回退重跑这一份
-            print("[提示] 常驻转写进程已退出，本份回退逐文件模式", file=sys.stderr)
-            self.broken = True
-            return None
-        try:
-            resp = json.loads(line)
-        except ValueError:
-            self.broken = True
-            return None
-        self.jobs += 1
-        return bool(resp.get("ok")), resp.get("error"), resp.get("stdout") or ""
-
-    def _kill(self):
-        """强杀 worker 并清空引用。与 close 的区别：close 是优雅退出，这是异常路径。"""
-        proc, self.proc = self.proc, None
-        if proc is None:
-            return
-        try:
-            proc.kill()
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            pass
-
-    def close(self):
-        if self.proc is None:
-            return
-        try:
-            self.proc.stdin.write(json.dumps({"op": "shutdown"}) + "\n")
-            self.proc.stdin.flush()
-            self.proc.wait(timeout=10)
-        except Exception:
-            pass
-        finally:
-            self._kill()
+_worker_pool = WorkerPool()
 
 
-_worker = None
+def _new_worker(script: Path, verbose: bool = False, timeout_s: float = None) -> AsrWorker:
+    """构造 worker 并注入主管线特有的环境构造与降级日志。"""
+    return AsrWorker(script, env_factory=child_env, on_degraded=_degraded,
+                     verbose=verbose, timeout_s=timeout_s)
 
 
 def asr_worker(script: Path, verbose: bool = False):
     """进程内单例：整批素材共用一个常驻转写进程"""
-    global _worker
-    if _worker is None or _worker.script != script:
-        _worker = AsrWorker(script, verbose=verbose)
-    return _worker
+    return _worker_pool.get(script, env_factory=child_env, on_degraded=_degraded,
+                            verbose=verbose)
 
 
 def shutdown_asr_worker():
-    global _worker
-    if _worker is not None:
-        _worker.close()
-        _worker = None
+    _worker_pool.shutdown()
 
 
 def call_asr(vocals: Path, opts: dict, force: bool = False, tag: str = None):
@@ -1554,122 +1421,28 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
     return "done"
 
 
-def _find_minutes(stem_dir: Path, media_dir: Path | None, out_stem: str) -> Path | None:
-    """定位纪要文件：先工作子目录，再素材所在目录。
+# 纪要旁挂四步（发现 → 校验 → 查重 → 清洗）移到 tools/minutes_sidecar.py：
+# 它们与转写本身无关，每步都只是调 tools/ 下的独立脚本，独立成模块更便于测试。
+# tools_dir 与子进程环境由这里注入。
+from minutes_sidecar import MinutesSidecar, find_minutes as _find_minutes  # noqa: E402
 
-    meeting-notes-expert v1.23.0 起纪要固定交付到录音目录
-    （`<录音目录>/会议纪要-<录音名>.docx`），所以非 --flat 模式也必须查 media_dir——
-    只看工作子目录会让新落点下的纪要永远发现不了。"""
-    stem = out_stem.split("-", 1)[-1]
-    dirs = [stem_dir]
-    if media_dir is not None and media_dir != stem_dir:
-        dirs.append(media_dir)
-    for d in dirs:
-        for ext in (".md", ".docx"):
-            p = d / f"会议纪要-{stem}{ext}"
-            if p.is_file():
-                return p
-    return None
+_minutes_sidecar = MinutesSidecar(SCRIPT_DIR / "tools", env_factory=child_env)
 
 
 def handle_minutes_sidecars(stem_dir: Path, media_dir: Path | None,
                             out_stem: str, source_md: Path) -> None:
-    """纪要旁挂产物：结构化 JSON 导出 + 质量校验。
-
-    触发条件是「同目录存在纪要」，不是「本次转写成功」，因为纪要往往在转写之后
-    由会话内 AI 写出——管线重跑一次就会自动补上 JSON，不需要另外手工跑命令。
-
-    JSON 落工作子目录而不是纪要旁边：交付规则要求录音目录只多出纪要 docx 一件，
-    把 json 也放过去会破坏这条；代价是 --flat 删工作目录时 json 一并消失，
-    此时纪要 docx 仍在录音目录。
-
-    任何异常都只告警不抛出：纪要是人写的稿子，校验失败不该让转写结果被判失败，
-    更不该阻断批量里其余素材。"""
-    minutes = _find_minutes(stem_dir, media_dir, out_stem)
-    if minutes is None:
-        return
-    tool = SCRIPT_DIR / "tools" / "minutes_quality.py"
-    if not tool.is_file():
-        return
-    stem = out_stem.split("-", 1)[-1]
-    out_json = stem_dir / f"会议纪要-{stem}.json"
-    cmd = [sys.executable, str(tool), str(minutes), "--export", "--check",
-           "--out", str(out_json), "--source", str(source_md)]
-    # 校验结论要让人在主管线日志里看到：这一步的价值就是「格式问题在交付前暴露」，
-    # 静默跑完等于没跑。工具本身不因校验 FAIL 返回非零，故 catch 只兜真正的异常。
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", check=False, env=child_env(), shell=False)
-        merged = (proc.stdout or "") + (proc.stderr or "")
-        for line in merged.strip().splitlines():
-            if line.startswith(("[导出]", "[校验]", "  FAIL", "  WARN")):
-                print(f"[纪要] {line.strip()}")
-    except OSError:
-        print(f"[提示] {minutes.name}：纪要导出或校验未完成，已保留原始稿"
-              f"（转写结果不受影响）", file=sys.stderr)
-
-    # 先查重复再清洗：清洗会在句末删掉出处锚点，句子变短后 containment 略降，
-    # 而且重复问题与锚点无关，早报一次避免清洗后再想回溯原句。
-    _check_minutes_dup(minutes)
-    _clean_delivered_minutes(minutes)
+    """纪要旁挂处理总入口。委托给 tools/minutes_sidecar.py。"""
+    _minutes_sidecar.handle(stem_dir, media_dir, out_stem, source_md)
 
 
 def _check_minutes_dup(minutes: Path) -> None:
-    """纪要跨节重复自检：同一件事在几节各写一遍是最高频的返工原因。
-
-    只告警不阻断：重复属于文体问题，不影响可用性，但它必须被看见——
-    实测首版 4300 字与去重后 1943 字信息量相同，读者多读的那一半全是重复。
-
-    清洗之前先查：出处锚点还没剥离时句子更长，containment 更稳。
-    """
-    tool = SCRIPT_DIR / "tools" / "check_minutes_dup.py"
-    if not tool.is_file():
-        return
-    try:
-        proc = subprocess.run(
-            [sys.executable, str(tool), str(minutes)],
-            capture_output=True, text=True, encoding="utf-8",
-            errors="replace", check=False, env=child_env(), shell=False)
-        for line in ((proc.stdout or "") + (proc.stderr or "")).strip().splitlines():
-            if line.strip():
-                print(f"[纪要去重] {line.strip()}")
-    except OSError as exc:
-        print(f"[提示] {minutes.name}：重复检测未执行（{type(exc).__name__}）",
-              file=sys.stderr)
+    """纪要跨节重复自检。委托给 tools/minutes_sidecar.py。"""
+    _minutes_sidecar.check_dup(minutes)
 
 
 def _clean_delivered_minutes(minutes: Path) -> None:
-    """交付稿清洗：剥离出处标注，并提醒改写逐字原话。
-
-    为什么要挂在管线里而不是留给人工：出处与整句口语原话都是「校验需要、交付不要」
-    的东西，靠每次记得手工跑一步必然漏（2026-12-05 实测漏了两轮才被用户指出）。
-    挂进收尾即「只要管线跑过，同目录的纪要就一定被清洗过」，不再依赖记忆。
-
-    只对落在素材目录的 docx 生效，且只就地改那一份：
-      - 工作子目录里的 md 稿是要喂给校验器的，剥了出处会让溯源全部失效，故不动。
-      - 有长引文时只告警不改写——改写属于语义判断，脚本做不了，硬改会歪曲原意。
-
-    清洗失败只告警：它不该让一次成功的转写被判失败。"""
-    if minutes.suffix.lower() != ".docx":
-        return
-    tool = SCRIPT_DIR / "tools" / "strip_minutes_sources.py"
-    if not tool.is_file():
-        return
-    try:
-        proc = subprocess.run(
-            [sys.executable, str(tool), str(minutes), "--quiet"],
-            capture_output=True, text=True, encoding="utf-8",
-            errors="replace", check=False, env=child_env(), shell=False)
-        merged = ((proc.stdout or "") + (proc.stderr or "")).strip()
-        for line in merged.splitlines():
-            if line.strip():
-                print(f"[纪要清洗] {line.strip()}")
-        if proc.returncode != 0:
-            print(f"[纪要清洗] {minutes.name} 仍需人工处理（见上），"
-                  f"交付前请改写后再跑一次", file=sys.stderr)
-    except OSError as exc:
-        print(f"[提示] {minutes.name}：交付稿清洗未完成（{type(exc).__name__}），"
-              f"纪要仍可用", file=sys.stderr)
+    """交付稿清洗。委托给 tools/minutes_sidecar.py。"""
+    _minutes_sidecar.clean(minutes)
 
 
 def _is_under(path: Path, root: Path) -> bool:

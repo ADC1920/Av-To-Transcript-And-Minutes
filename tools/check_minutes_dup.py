@@ -25,6 +25,7 @@
 import argparse
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 # 参与比对的正文章节。「待办事项」是表格，「会议基本信息」是字段区，都排除。
@@ -118,11 +119,32 @@ def find_dups(text, threshold=SIM_THRESHOLD):
 
 
 def read_any(path: Path) -> str:
+    """读成带 `## ` 标记的 markdown 文本。
+
+    docx 不能直接拼 p.text：标题的层级信息在 style 里，纯文本会把「会议结论」
+    「关键决策」这类节名与正文混成一片，split_sections 的 `^## ` 正则一条都匹配不上，
+    结果永远报「未发现重复」（2026-12-05 实测：三节写同一句话却零报出）。
+    这里按 Heading 样式还原 `#` 层级，Heading 1 → `## `（与纪要 md 的节级一致）。
+    """
     if path.suffix.lower() == ".docx":
         from docx import Document
         doc = Document(str(path))
-        lines = [p.text for p in doc.paragraphs if p.text.strip()]
-        return "\n".join(lines)
+        out = []
+        for p in doc.paragraphs:
+            text = p.text.strip()
+            if not text:
+                continue
+            style = (p.style.name or "")
+            if style.startswith("Heading"):
+                try:
+                    level = int(style.split()[-1])
+                except ValueError:
+                    level = 2
+                # docx 的 Heading 1 对应 md 的 ##（Title 才是 #）
+                out.append("#" * (level + 1) + " " + text)
+            else:
+                out.append(text)
+        return "\n".join(out)
     return path.read_text(encoding="utf-8")
 
 
@@ -180,6 +202,23 @@ def selftest():
         "**决定成立绩效考核组，落在综合办公室，由负责人担任组长。**\n"
     )
     check("同节内不计跨节", find_dups(text_same_sec) == [])
+
+    # docx 路径：标题层级必须还原成 ## 标记，否则切不出节、永远零报
+    try:
+        from docx import Document
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "m.docx"
+            doc = Document()
+            for name in ("会议结论", "关键决策", "会议内容"):
+                doc.add_heading(name, 1)
+                doc.add_paragraph("决定成立绩效考核组，落在综合办公室，由负责人担任组长。")
+            doc.save(str(p))
+            got = read_any(p)
+            check("docx 还原 ## 标记", "## 会议结论" in got, got[:80])
+            check("docx 能切出节", len(split_sections(got)) == 3, str(len(split_sections(got))))
+            check("docx 跨节重复被抓", len(find_dups(got)) >= 1)
+    except ImportError:
+        print("  SKIP python-docx 未安装")
 
     print(f"\n合计：PASS {ok} / FAIL {fail}")
     return 0 if fail == 0 else 1
