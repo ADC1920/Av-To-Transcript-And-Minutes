@@ -270,6 +270,14 @@ def test_minutes_discovery():
     print("[8b] 纪要发现与交付落点")
     import av_to_transcript_and_minutes as pipe
     import importlib.util as _u
+    # CI 的 offline job 只装 numpy，不装 python-docx（由 skill-minutes job 覆盖）。
+    # 本用例必须造出真实可解析的 docx，缺库就整例跳过——直接 import 会让整个
+    # 测试文件在 import 阶段崩掉，后面几十条零依赖用例一条都跑不到（2026-12-05 实测）。
+    try:
+        import docx as _docx  # noqa: F401
+    except ImportError:
+        print("  SKIP python-docx 未安装（由 skill-minutes job 覆盖）")
+        return
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         media_dir = root / "录音"
