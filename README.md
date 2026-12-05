@@ -289,12 +289,35 @@ python tools/check_minutes_dup.py --selftest
 
 **md 稿不动**：工作子目录里的 `会议纪要-*.md` 是校验器的输入，剥了出处会让数字与责任归属溯源全部失效，所以清洗只作用于落在素材目录的交付 docx。
 
+### 缓存与中间件清理
+
+`separated_out/<stem>/` 下每份素材会留 `人声.wav`（111 分钟约 1.2 GB）与 `转写结果_*.json`。这些是「命中缓存不重转」的载体，但此前只有显式 `--clean` 才清，批量跑几十个素材就是几十 GB 堆积。
+
+淘汰只影响重跑成本，不影响正确性——缓存键已含源文件指纹，删掉后重跑会重新识别，结果一致。**成稿永不删**（可删清单是文件名白名单）。
+
+```bash
+# 启动时先清理再转写
+python av_to_transcript_and_minutes.py 素材/ --cache-max-age 30
+python av_to_transcript_and_minutes.py 素材/ --cache-max-size 20G
+
+# 只清缓存不转写
+python av_to_transcript_and_minutes.py -o out/ --prune-cache --cache-max-size 20G
+
+# 单独调用工具（支持 --dry-run）
+python tools/prune_cache.py out/ --max-age 7 --dry-run
+```
+
+两条淘汰轴取并集：年龄按「目录内最新文件」判，容量按「整目录最旧优先」删——同一素材的音频与 JSON 不会被拆成一半留一半。
+
+MCP 的任务目录（`~/.av2m/jobs/`）另有独立清理：每次 `transcribe_start` 前保留最近 50 个任务目录（`AV2M_JOBS_KEEP` 可调），`run.log` 超过 2 MB 只留尾部（`AV2M_LOG_MAX_BYTES` 可调）。
+
 ## 工具层
 
 | 工具 | 用途 |
 | --- | --- |
 | `tools/speaker_timeline.py` | 转写结果 JSON 或会议原文 docx 渲染成说话人泳道图 HTML 片段，也可改用 `--rttm` 作数据源 |
 | `tools/meeting_index.py` | 跨会议检索，SQLite FTS5，`add` / `search` / `stats` / `open` |
+| `tools/prune_cache.py` | 清理输出目录的转写缓存与中间音频，按年龄/容量淘汰，不碰成稿 |
 | `tools/minutes_quality.py` | 纪要结构化导出 + 技能自带校验器，一个入口 |
 | `tools/minutes_eval.py` | 纪要质量评测门禁：编造数字、数字与责任人溯源率、必填节齐全度 |
 | `tools/strip_minutes_sources.py` | 纪要交付稿清洗：自动剥出处标注、检出逐字原话；管线收尾已自动调用 |

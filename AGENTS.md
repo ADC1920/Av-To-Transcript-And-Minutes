@@ -74,8 +74,7 @@
 
 ## 识别引擎
 
-- 默认识别引擎可用环境变量 `ASR_ENGINE` 覆盖本机默认值（如 `ASR_ENGINE=cloud`），命令行显式传参优先。
-- `--diarize-engine auto` 在会议模式下先探测 pyannote.audio，未装时回落 campp 并提示，不再子进程崩溃。
+- 默认识别引擎可用环境变量 `ASR_ENGINE` 覆盖本机默认值（如 `ASR_ENGINE=cloud`），命令行显式传参优先。- `--diarize-engine auto` 在会议模式下先探测 pyannote.audio，未装时回落 campp 并提示，不再子进程崩溃。
 - 未装 demucs 时分离环节直接报可读结论并按单素材计失败，批量不中断；纯人声素材加 `--no-separate` 绕开。
 - `article-format` 定位顺序：`ARTICLE_SKILL_DIR` → `~/.zcode/skills` → `~/.agents/skills` → `~/.claude/skills` → 仓库 `skills/`。
 
@@ -87,6 +86,13 @@
   - `~/.av2m/meetings.db` 跨会议检索索引（`tools/meeting_index.py`，可用 `AV2M_INDEX` 覆盖）
   - `~/.av2m/jobs/` MCP 任务状态（`tools/mcp_server.py`，可用 `AV2M_JOBS` 覆盖）
   两者都含真实会议路径与逐段原文，换机需自行迁移，删掉只影响检索与任务查询、不影响成稿。
+
+## 后端健壮性约定（2026-12-05）
+
+- **子进程读应答必须带超时**。`AsrWorker` 的 `readline()` 曾无超时：worker 卡死（模型 hang、CUDA 设备丢失）时 `poll()` 仍返回 None，整批任务无声挂住。现按素材时长自适应超时（`TIMEOUT_PER_AUDIO_SEC = 3.0`，下限 120 秒），超时即 kill 并回退逐文件。
+- **OOM 必须自动降级**。Qwen 分支的置信度计算会为每步保留完整词汇分布，长素材必炸。`qwen_transcribe_oom_safe` 捕获后拆半重试（深度 3），单块仍失败时抛可读建议。AED 分支用「空结果」作 OOM 信号，Qwen 用异常——两条路径信号不同，别混用。
+- **可重建的中间产物要有淘汰机制**。缓存与分离音频用 `tools/prune_cache.py`（`--cache-max-age` / `--cache-max-size` / `--prune-cache`）；MCP 任务目录在每次 `transcribe_start` 前按数量清理（`AV2M_JOBS_KEEP` 默认 50，`run.log` 超 2 MB 只留尾部）。**成稿与用户素材永不删**，可删清单是文件名白名单。
+- **探测类失败要留痕迹**。音量、信噪比、pyannote 可用性这类可选增强，失败返回 None/False 是对的，但要过 `_degraded()` 记一条带异常类型名的日志（同一能力+类型只报一次）。静默吞掉异常会让「缺库」表现成「没这个能力」——CI 上那个 docx 用例崩整个文件就是同一类问题。
 
 ## 文档
 

@@ -28,6 +28,7 @@ import asyncio
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -279,6 +280,12 @@ def start_job(path, options):
             "command": cmd, "status": "queued", "created_at": now(),
             "output": flat.get("output") or str(src.parent / "separated_out")}
     write_job(jid, data)
+    # 启动新任务前先清理旧任务目录：放在这里而不是服务启动时，
+    # 是因为 MCP 服务可能常驻数天，只在启动时清等于永不清。
+    try:
+        prune_jobs()
+    except Exception as exc:        # 清理失败绝不能挡住转写
+        print(f"[warn] 任务目录清理失败：{type(exc).__name__}: {exc}", file=sys.stderr)
     threading.Thread(target=run_job, args=(jid, cmd), daemon=True).start()
     return jid, data
 
@@ -322,6 +329,91 @@ def list_recent(limit=20):
                 continue
     jobs.sort(key=lambda j: j.get("created_at") or "", reverse=True)
     return jobs[:limit]
+
+
+# ---- 任务目录清理 ----------------------------------------------------------
+# 每个 job 一个目录，内含 job.json 与 run.log（长素材可达数百 MB）。此前没有任何
+# 清理逻辑，长期用 MCP 跑批会让 ~/.av2m/jobs 无限增长。
+# 保留策略按「数量」而非时长：查询按时间倒序取最近 N 个，保数量就能覆盖真实使用；
+# 按天数删会在闲置一段时间后把还能查的历史一起清掉。
+
+JOBS_KEEP = int(os.environ.get("AV2M_JOBS_KEEP") or 50)
+# run.log 超出此大小则只留尾部，避免单个长任务把日志撑到几百 MB
+RUN_LOG_MAX_BYTES = int(os.environ.get("AV2M_LOG_MAX_BYTES") or (2 << 20))
+
+
+def _job_created(d: Path):
+    """取任务创建时间；job.json 坏了就退回目录 mtime，再不行当最旧。"""
+    p = d / "job.json"
+    if p.is_file():
+        try:
+            return json.loads(p.read_text(encoding="utf-8")).get("created_at") or ""
+        except (ValueError, OSError):
+            pass
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(d.stat().st_mtime))
+    except OSError:
+        return ""
+
+
+def trim_run_log(path: Path, max_bytes: int = RUN_LOG_MAX_BYTES) -> int:
+    """日志超限时只保留尾部，返回释放的字节数。文件不存在或未超限返回 0。
+
+    为什么留尾部而不是头部：排障看的是最近的报错，任务开头的模型加载日志没有诊断价值。
+    """
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return 0
+    if size <= max_bytes:
+        return 0
+    try:
+        with path.open("rb") as f:
+            f.seek(size - max_bytes)
+            tail = f.read()
+        nl = tail.find(b"\n")            # 从下一个换行开始，避免留半行
+        if 0 <= nl < len(tail) - 1:
+            tail = tail[nl + 1:]
+        path.write_bytes(tail)
+        return size - len(tail)
+    except OSError:
+        return 0
+
+
+def prune_jobs(keep: int = None, log=None) -> dict:
+    """只保留最近 keep 个任务目录，其余删除；顺带截断超限的 run.log。
+
+    返回 {removed, kept, freed_bytes}。JOBS_DIR 不存在时视为空，不报错。
+    """
+    keep = JOBS_KEEP if keep is None else keep
+    log = log or (lambda m: None)
+    if not JOBS_DIR.is_dir():
+        return {"removed": 0, "kept": 0, "freed_bytes": 0}
+
+    dirs = [d for d in JOBS_DIR.iterdir() if d.is_dir()]
+    dirs.sort(key=_job_created, reverse=True)
+
+    freed = 0
+    for d in dirs[:keep]:                # 保留下来的：日志超限就截断
+        freed += trim_run_log(d / "run.log")
+
+    removed = 0
+    for d in dirs[keep:]:
+        for f in d.rglob("*"):
+            if f.is_file():
+                try:
+                    freed += f.stat().st_size
+                except OSError:
+                    pass
+        try:
+            shutil.rmtree(d)
+            removed += 1
+        except OSError as exc:
+            log(f"[warn] 任务目录删除失败 {d.name}：{type(exc).__name__}")
+    if removed or freed:
+        log(f"[任务清理] 删除 {removed} 个旧任务，释放 "
+            f"{freed / (1 << 20):.1f} MB，保留 {min(keep, len(dirs))} 个")
+    return {"removed": removed, "kept": min(keep, len(dirs)), "freed_bytes": freed}
 
 
 def build_server():

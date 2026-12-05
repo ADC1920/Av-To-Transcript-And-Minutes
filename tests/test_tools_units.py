@@ -973,6 +973,117 @@ def test_check_minutes_dup():
         check("不同内容不误报", dup.find_dups(dup.read_any(p2)) == [])
 
 
+def test_worker_timeout():
+    """常驻 worker 卡死必须超时回退，不能无声挂住整批。"""
+    print("[23] 常驻转写进程：卡死超时与回退")
+    import av_to_transcript_and_minutes as pipe
+
+    with tempfile.TemporaryDirectory() as td:
+        # 永远不回话的假 worker
+        fake = Path(td) / "fake_worker.py"
+        fake.write_text("import sys, time\nfor line in sys.stdin:\n    time.sleep(9999)\n",
+                        encoding="utf-8")
+        audio = Path(td) / "a.wav"
+        audio.write_bytes(b"x")   # 时长读不出，走默认估值
+
+        w = pipe.AsrWorker(fake, timeout_s=2.0)
+        import time as _t
+        t0 = _t.time()
+        res = w.run(audio, [])
+        elapsed = _t.time() - t0
+        check("卡死返回 None 交给回退", res is None, str(res))
+        check("卡死标记 broken", w.broken)
+        check("卡死清理进程引用", w.proc is None)
+        check("超时按设定触发（<10s）", elapsed < 10, f"{elapsed:.1f}s")
+
+
+def test_qwen_oom_safe():
+    """Qwen 分支 OOM 拆批：结果顺序不变，非 OOM 异常不吞。"""
+    print("[24] Qwen 转写显存兜底")
+    sys.path.insert(0, str(ROOT / "skills" / "funasr-transcribe" / "scripts"))
+    import qwen_asr as q
+    logs = []
+
+    # 正常路径不拆批
+    calls = []
+
+    def ok_infer(paths):
+        calls.append(len(paths))
+        return [{"transcription": p} for p in paths]
+
+    r = q.qwen_transcribe_oom_safe(["a", "b", "c", "d"], ok_infer, logs.append)
+    check("正常路径结果完整", [x["transcription"] for x in r] == ["a", "b", "c", "d"])
+    check("正常路径只调一次", calls == [4], str(calls))
+
+    # OOM 拆批后顺序不变
+    def flaky(paths):
+        if len(paths) > 2:
+            raise RuntimeError("CUDA out of memory. Tried to allocate 4.9 GiB")
+        return [{"transcription": p} for p in paths]
+
+    r = q.qwen_transcribe_oom_safe(["a", "b", "c", "d"], flaky, logs.append)
+    check("拆批后顺序一致", [x["transcription"] for x in r] == ["a", "b", "c", "d"])
+
+    # 非 OOM 的 RuntimeError 必须原样抛回
+    def bad(paths):
+        raise RuntimeError("shape mismatch in decoder")
+
+    try:
+        q.qwen_transcribe_oom_safe(["a"], bad, logs.append)
+        check("非 OOM 异常原样抛出", False, "被吞了")
+    except RuntimeError as e:
+        check("非 OOM 异常原样抛出", "shape mismatch" in str(e))
+
+    # 单块仍 OOM 要给可读建议
+    def always(paths):
+        raise RuntimeError("CUDA out of memory")
+
+    try:
+        q.qwen_transcribe_oom_safe(["a"], always, logs.append)
+        check("单块 OOM 给可读建议", False, "未报错")
+    except RuntimeError as e:
+        check("单块 OOM 给可读建议", "显存不足" in str(e) and "max-unit" in str(e))
+
+
+def test_mcp_jobs_prune():
+    """MCP 任务目录清理：按数量留最新，日志只留尾部，目录缺失不报错。"""
+    print("[25] MCP 任务目录清理")
+    import mcp_server as m
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        old_jobs_dir = m.JOBS_DIR
+        m.JOBS_DIR = root
+        try:
+            for i in range(5):
+                d = root / f"job{i}"
+                d.mkdir()
+                (d / "job.json").write_text(
+                    json.dumps({"created_at": f"2026-12-0{i + 1}T00:00:00"}),
+                    encoding="utf-8")
+                (d / "run.log").write_bytes(b"x" * 300)
+
+            res = m.prune_jobs(keep=2)
+            check("按数量删旧任务", res["removed"] == 3, str(res))
+            check("保留数正确", res["kept"] == 2)
+            check("留下的是最新的",
+                  sorted(p.name for p in root.iterdir()) == ["job3", "job4"])
+
+            # 日志截断：留尾部不留头部
+            big = root / "job3" / "run.log"
+            big.write_bytes(b"A" * 4000 + b"\n" + b"B" * 1000)
+            m.trim_run_log(big, 1000)
+            check("日志截断到上限内", big.stat().st_size <= 1000)
+            check("日志保留尾部", big.read_bytes().endswith(b"B" * 1000))
+
+            # 目录不存在时安全返回
+            m.JOBS_DIR = root / "notexist"
+            check("目录缺失安全返回",
+                  m.prune_jobs(keep=2) == {"removed": 0, "kept": 0, "freed_bytes": 0})
+        finally:
+            m.JOBS_DIR = old_jobs_dir
+
+
 def main():
     test_manifest_item()
     test_mcp_params()
@@ -996,6 +1107,9 @@ def main():
     test_strip_minutes_sources()
     test_clean_delivered_minutes()
     test_check_minutes_dup()
+    test_worker_timeout()
+    test_qwen_oom_safe()
+    test_mcp_jobs_prune()
     print(f"\n合计 {passed + failed}，PASS {passed}，FAIL {failed}")
     return 0 if failed == 0 else 1
 
