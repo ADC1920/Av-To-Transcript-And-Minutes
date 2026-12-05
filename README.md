@@ -235,6 +235,60 @@ python tools/minutes_quality.py 会议纪要-x.docx --export --check --source �
 - `decisions[]`：`{text, source}` 对象数组；`decision_texts[]` 保留纯文本形态供旧消费方使用
 - `document_status`：`complete` / `degraded` / `failed`，与 `processing_warnings[]` 一起下发，不必翻日志判断这份纪要残不残
 
+### 交付稿清洗（出处 + 逐字原话）
+
+`meeting-notes-expert` 要求待办备注写「出处：00:35 张三」、决策条目可带锚点，正文还鼓励留逐字引文作为「读过会」的证据。这些对校验有用，但交付给读者的稿子不需要。清洗放在校验之后、交付之前。
+
+**已挂进管线收尾，不需要每次手工跑**：`handle_minutes_sidecars` 在跑完纪校验后会调 `_clean_delivered_minutes`，同目录的 `会议纪要-*.docx` 自动清洗，日志出现 `[纪要清洗]` 行。手工调用仍然可用：
+
+```bash
+python tools/strip_minutes_sources.py 纪要-终.docx            # 就地清洗
+python tools/strip_minutes_sources.py 纪要-终.docx 交付.docx   # 另存
+python tools/strip_minutes_sources.py 纪要-终.docx --check     # 只报告，有问题退出码 1
+python tools/strip_minutes_sources.py --selftest
+```
+
+两类动作性质不同：
+
+| 动作 | 对象 | 处理 |
+| --- | --- | --- |
+| 自动剥离 | 决策句末「（出处：…）」、待办备注「出处：…；」前缀 | 直接删。段内加粗与表格版式不动（run 级替换，不重建段落） |
+| 只报不改 | 长度 ≥20 字的「…」逐字原话 | 告警并列出原文，由写稿人改写为书面总结 |
+
+**长引文为什么只报不改**：把口语原话改写成总结属于语义判断，脚本做不了——删掉引号会留下病句，机械替换必然歪曲原意。阈值定 20 字的依据是：术语强调（「绩效」「绩效奖金」）都在 5 字内，短引文多为短语引用，20 字以上必定是成句口语。
+
+### 纪要文体：一事一说
+
+纪要是给参会人**加强记忆**用的，不是会议过程记录。同一件事只讲一次，是最容易返工的地方——「会议结论」「关键决策」「会议内容」三节各写一遍同一结论，读起来像三份稿子拼在一起。
+
+实测 111 分钟素材首版 4300 字（5 页），去重后 1943 字（4 页），信息一条没少。
+
+各节职责边界：
+
+| 节 | 只答什么 |
+| --- | --- |
+| 会议结论 | 最终定了哪几件事 + 前提，两到三句 |
+| 关键决策 | 定了什么，肯定句式，一条一事 |
+| 会议内容 | 为什么这么定、口径与数字怎么来的、示例 |
+| 待定与开放问题 | 真未决的、卡在哪 |
+| 风险与顾虑 | 真风险与顾虑 |
+
+**判据**：拆开决策节与内容节，同一句话不应在两处出现。任务索引不算重复——待办写「设计 20% 扣减名目」，待定写「名目尚未形成」，各管一件事。
+
+**成稿目标**：正文约 2000 字量级、4 页内。超了先回去查跨节重复，不要靠删信息压长度。
+
+去重有工具可查，已挂进管线收尾（`[纪要去重]` 日志行）：
+
+```bash
+python tools/check_minutes_dup.py 纪要.docx          # 报告跨节重复
+python tools/check_minutes_dup.py 纪要.docx --strict  # 有重复即退出码 1
+python tools/check_minutes_dup.py --selftest
+```
+
+判据是句子级字符 trigram 的 containment：重复叙述的典型形态是「决策句是内容句的子集」，containment 接近 1.0；换了主谓的同义改写（「成立」→「设立」）约 0.4，不判重复——读者不会觉得读了两遍。工具只管机检，删哪一处仍需人判断（保留更靠前的一节）。
+
+**md 稿不动**：工作子目录里的 `会议纪要-*.md` 是校验器的输入，剥了出处会让数字与责任归属溯源全部失效，所以清洗只作用于落在素材目录的交付 docx。
+
 ## 工具层
 
 | 工具 | 用途 |
@@ -243,6 +297,8 @@ python tools/minutes_quality.py 会议纪要-x.docx --export --check --source �
 | `tools/meeting_index.py` | 跨会议检索，SQLite FTS5，`add` / `search` / `stats` / `open` |
 | `tools/minutes_quality.py` | 纪要结构化导出 + 技能自带校验器，一个入口 |
 | `tools/minutes_eval.py` | 纪要质量评测门禁：编造数字、数字与责任人溯源率、必填节齐全度 |
+| `tools/strip_minutes_sources.py` | 纪要交付稿清洗：自动剥出处标注、检出逐字原话；管线收尾已自动调用 |
+| `tools/check_minutes_dup.py` | 纪要跨节重复检测：同一件事不在几节各写一遍；管线收尾已自动调用 |
 | `tools/mcp_server.py` | MCP 工具服务（stdio），job 语义 |
 
 ```bash

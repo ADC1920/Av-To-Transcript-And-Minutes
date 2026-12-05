@@ -154,6 +154,25 @@ job 状态落 `~/.av2m/jobs/<job_id>/job.json`（可用 `AV2M_JOBS` 覆盖），
 
 **仍未装**：无。`pyannote.audio` 4.0.7 与 `pypinyin` 0.55.0 已补齐，上游全部本地能力可用。
 
+### 长素材批量识别的 OOM：置信度计算是真正的峰值（2026-12-05）
+
+上表的单块峰值不随批数量变化，但 `transcribe_batch` 的**置信度计算**会。111 分钟、1013 个发言块的素材实测在识别第 3 批后 OOM：
+
+```
+torch.stack([torch.log_softmax(sc.float(), -1) for sc in gen.scores])   # 每个生成步一份完整词汇分布
+```
+
+每批 8 块，批内被 padding 到最长块（`--max-unit` 默认 60000ms，约 100 token/块），
+8 × 100 × 151936 词表 × 4B ≈ **4.9 GB**，叠在 3.4 GB 权重上必然超 8 GB。
+
+**`--batch-size` 调小无效**：Qwen 分支写死 `bs = max(args.batch_size, 8)`，传 1 也按 8 跑。
+
+**可行的本地绕法**：`--asr-extra "--max-unit 20000"`，把单块上限压到 20 秒，steps 减半、峰值大幅下降。8 分钟样本验证通过两次，无 OOM。注意 `--max-unit` 不在主管线白名单，直接传会报 unrecognized arguments，必须走 `--asr-extra` 透传。代价是发言块被切得更碎，成稿可读性下降。
+
+**更实际的选择**：长素材（>500 块）直接走 `--asr-engine cloud`。message 通道整文件上传，本地不占显存；实测 837 块、689 秒跑完，无截断回退。音频会上传云端，涉密素材不适用。
+
+**别把 pyannote 的占用当成泄漏**：云端识别时本机仍在跑 pyannote 分离，GPU 显存 2.3 GB、利用率 100% 是正常工作中，分离完成会自动 `gc_cuda()` 释放。此时终止等于让已完成的分块作废。
+
 ## torchcodec 冲突的规避方式
 
 装 `pyannote.audio` 会带入 `torchcodec`，而 torchcodec 与静态 FFmpeg 不兼容。README 原方案是装完卸掉 torchcodec，但实测发现**不卸也能跑**，前提是代码绕开它的解码路径：

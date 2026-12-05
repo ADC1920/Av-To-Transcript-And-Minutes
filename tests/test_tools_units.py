@@ -259,6 +259,75 @@ def test_minutes_quality():
     check("selftest 入口可跑", callable(mq.selftest))
 
 
+def test_minutes_discovery():
+    """纪要发现逻辑：新落点（录音目录）必须被发现，JSON 不得落进录音目录。
+
+    业务规则来自 meeting-notes-expert v1.23.0 的交付口径：
+      ①纪要唯一成品在录音目录 `会议纪要-<录音名>.docx`；
+      ②该目录只新增这一件，结构化 JSON 属过程件，不能跟着落过去。
+    这两条任一失效，用户的录音目录就会被污染或纪要永远不被校验。
+    """
+    print("[8b] 纪要发现与交付落点")
+    import av_to_transcript_and_minutes as pipe
+    import importlib.util as _u
+    # CI 的 offline job 只装 numpy，不装 python-docx（由 skill-minutes job 覆盖）。
+    # 本用例必须造出真实可解析的 docx，缺库就整例跳过——直接 import 会让整个
+    # 测试文件在 import 阶段崩掉，后面几十条零依赖用例一条都跑不到（2026-12-05 实测）。
+    try:
+        import docx as _docx  # noqa: F401
+    except ImportError:
+        print("  SKIP python-docx 未安装（由 skill-minutes job 覆盖）")
+        return
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        media_dir = root / "录音"
+        stem_dir = root / "separated_out" / "周会"
+        media_dir.mkdir(parents=True)
+        stem_dir.mkdir(parents=True)
+        src = stem_dir / "会议原文-周会.md"
+        src.write_text("# 会议原文：周会\n\n[00:00] 张三：开始。\n", encoding="utf-8")
+
+        def _make_docx(p: Path) -> None:
+            """写一份真实可解析的 docx；占位字节会让旁挂导出报 package 错误。"""
+            import docx as _docx
+            d = _docx.Document()
+            d.add_heading("会议纪要：周会", 0)
+            d.add_paragraph("## 会议结论")
+            d.add_paragraph("本次会议决定采用方案 A。")
+            d.save(str(p))
+
+        # 规则①：纪要只存在录音目录（非 --flat 模式的常态）
+        delivered = media_dir / "会议纪要-周会.docx"
+        _make_docx(delivered)
+        found = pipe._find_minutes(stem_dir, media_dir, "会议原文-周会")
+        check("录音目录的纪要能被发现", found == delivered, str(found))
+
+        # 工作子目录优先：同一份纪要两处都有时取工作子目录，不重复处理
+        local = stem_dir / "会议纪要-周会.docx"
+        _make_docx(local)
+        found = pipe._find_minutes(stem_dir, media_dir, "会议原文-周会")
+        check("两处都有时工作子目录优先", found == local, str(found))
+
+        # 都没有时返回 None，调用方据此静默跳过
+        local.unlink()
+        delivered.unlink()
+        check("无纪要时返回 None",
+              pipe._find_minutes(stem_dir, media_dir, "会议原文-周会") is None)
+
+        # 规则②：JSON 落工作子目录，录音目录不得新增文件
+        if _u.find_spec("docx") is not None:
+            _make_docx(delivered)
+            before = sorted(p.name for p in media_dir.iterdir())
+            pipe.handle_minutes_sidecars(stem_dir, media_dir, "会议原文-周会", src)
+            after = sorted(p.name for p in media_dir.iterdir())
+            check("录音目录未被 JSON 污染", before == after, f"{before} -> {after}")
+            check("JSON 落在工作子目录",
+                  (stem_dir / "会议纪要-周会.json").is_file(),
+                  str(list(stem_dir.iterdir())))
+        else:
+            print("  SKIP JSON 落点（python-docx 未安装）")
+
+
 def test_minutes_eval():
     print("[9] 纪要质量评测")
     import importlib.util as _u
@@ -783,6 +852,127 @@ def test_readable_transcript():
     check("纯语气应答内联保留", "〔说话人1：嗯。〕" in md2, md2[-160:])
 
 
+def test_strip_minutes_sources():
+    """出处剥离：决策锚点与备注前缀都要删掉，且不能伤到说明文字与表格结构。"""
+    print("[20] 出处剥离：决策锚点与待办备注前缀")
+    import strip_minutes_sources as strip
+
+    # 决策句末锚点：三种括号写法都要剥，正文原样保留
+    check("中文括号锚点剥离",
+          strip.strip_decision_text("决定采用方案 A。（出处：1:09:10「全员考核」）"),
+          "决定采用方案 A。")
+    check("无括号锚点剥离",
+          strip.strip_decision_text("决定采用方案 A。出处：00:35 张三"),
+          "决定采用方案 A。")
+    check("无锚点不动", strip.strip_decision_text("决定采用方案 A。"), "决定采用方案 A。")
+
+    # 备注只删到第一个分号，说明里的分号不能误伤
+    check("备注前缀剥离", strip.strip_note_text("出处：00:35 张三；周五前给"), "周五前给")
+    check("说明内分号保留", strip.strip_note_text("出处：00:35 张三；A；B"), "A；B")
+    # 前导空白必须补回：表格单元格 split 后带空格，吃掉会让竖线贴住文字
+    check("备注前导空白保留", strip.strip_note_text(" 出处：00:35 张三；说明"), " 说明")
+
+    with tempfile.TemporaryDirectory() as td:
+        src, dst = Path(td) / "in.md", Path(td) / "out.md"
+        src.write_text(
+            "## 关键决策\n\n"
+            "**决定采用方案 A。** 说明。（出处：1:09:10「全员考核」）\n\n"
+            "## 待办事项\n\n"
+            "| 序号 | 待办事项 | 责任人 | 完成时间 | 优先级 | 状态 | 备注 |\n"
+            "| --- | --- | --- | --- | --- | --- | --- |\n"
+            "| 1 | 交材料 | 张三 | 2026-12-10 | 高 | 未开始 | 出处：00:35 张三；周五前给 |\n",
+            encoding="utf-8")
+        res = strip.strip_any(src, dst)
+        text = dst.read_text(encoding="utf-8")
+        check("决策锚点数", res["decisions"], 1)
+        check("备注前缀数", res["notes"], 1)
+        check("全文无出处残留", text.count("出处") == 0, f"残留 {text.count('出处')} 处")
+        check("备注说明保留", "周五前给" in text)
+        check("表格列数不变", text.splitlines()[-1].count("|"), 8)
+
+
+def test_clean_delivered_minutes():
+    """管线收尾清洗：出处被剥离，长引文只告警不改写，md 稿不动。"""
+    print("[21] 管线收尾：交付稿自动清洗")
+    import av_to_transcript_and_minutes as pipe
+    import strip_minutes_sources as strip
+
+    with tempfile.TemporaryDirectory() as td:
+        docx_path = Path(td) / "会议纪要-x.docx"
+        try:
+            from docx import Document
+        except ImportError:
+            print("  SKIP python-docx 未安装")
+            return
+        d = Document()
+        d.add_paragraph("决定采用方案 A。（出处：1:09:10「全员考核」）")
+        d.add_paragraph("会议指出，「你这里边说是对的了，就是说这个是对的，这就是工资部分嘛」。")
+        t = d.add_table(rows=2, cols=7)
+        row = ["1", "交材料", "张三", "待定", "高", "未开始",
+               "出处：00:35 张三；周五前给"]
+        for i, v in enumerate(row):
+            t.rows[1].cells[i].text = v
+        d.save(str(docx_path))
+
+        pipe._clean_delivered_minutes(docx_path)
+        after = Document(str(docx_path))
+        text = "\n".join(p.text for p in after.paragraphs)
+        table_text = "\n".join(c.text for r in after.tables[0].rows for c in r.cells)
+        check("收尾：出处已剥离", "出处" not in text and "出处" not in table_text)
+        check("收尾：备注说明保留", "周五前给" in table_text)
+        # 长引文不自动改写——脚本做不了语义判断，改了会歪曲原意
+        check("收尾：长引文保留待人工", "你这里边说是对的了" in text)
+
+        # md 稿不动：它是校验器的输入，剥了出处会让溯源全失效
+        md_path = Path(td) / "会议纪要-y.md"
+        md_path.write_text("决定采用方案 A。（出处：1:09:10「全员考核」）\n",
+                           encoding="utf-8")
+        pipe._clean_delivered_minutes(md_path)
+        check("收尾：md 稿不动",
+              "出处" in md_path.read_text(encoding="utf-8"))
+
+
+def test_check_minutes_dup():
+    """跨节重复检测：整句被复述要抓到，不同内容不能误报。"""
+    print("[22] 纪要跨节重复检测")
+    import check_minutes_dup as dup
+
+    short = "决定成立绩效考核组，落在综合办公室"
+    long = "会议决定成立绩效考核组，落在综合办公室，组长由该办公室负责人担任"
+    other = "决定业务员提成按80%当年发放"
+
+    # 重复的典型形态是「决策句是内容句的子集」，containment 应接近 1
+    check("短句被长句包含", dup.similarity(short, long) > 0.9,
+          f"sim={dup.similarity(short, long):.2f}")
+    check("不同事低分", dup.similarity(short, other) < 0.3,
+          f"sim={dup.similarity(short, other):.2f}")
+    check("空串不崩", dup.similarity("", short) == 0.0)
+    # 同义改写换了主谓，读者不觉得读了两遍，不该判重复
+    check("同义改写不判重复",
+          dup.similarity(short, "决定设立绩效考核组，放在综合办公室") < dup.SIM_THRESHOLD)
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "dup.md"
+        p.write_text(
+            "# 纪要\n\n## 关键决策\n\n"
+            "**决定成立绩效考核组，落在综合办公室，组长由该办公室负责人担任。**\n\n"
+            "## 会议内容\n\n"
+            "会议决定成立绩效考核组，落在综合办公室，组长由该办公室负责人担任。\n",
+            encoding="utf-8")
+        dups = dup.find_dups(dup.read_any(p))
+        check("跨节重复被抓", len(dups) >= 1, f"dups={len(dups)}")
+        check("重复相似度高", all(d["sim"] >= dup.SIM_THRESHOLD for d in dups))
+
+        p2 = Path(td) / "ok.md"
+        p2.write_text(
+            "# 纪要\n\n## 关键决策\n\n"
+            "**决定成立绩效考核组，落在综合办公室，组长由该办公室负责人担任。**\n\n"
+            "## 会议内容\n\n"
+            "现行薪酬由固定工资、绩效工资、提成工资与分红等部分组成。\n",
+            encoding="utf-8")
+        check("不同内容不误报", dup.find_dups(dup.read_any(p2)) == [])
+
+
 def main():
     test_manifest_item()
     test_mcp_params()
@@ -792,6 +982,7 @@ def main():
     test_timeline_render()
     test_fmt_ts()
     test_minutes_quality()
+    test_minutes_discovery()
     test_minutes_eval()
     test_mcp_options_model()
     test_mcp_tool_contracts()
@@ -802,6 +993,9 @@ def main():
     test_mcp_minutes_tools()
     test_mcp_artifact_lookup()
     test_readable_transcript()
+    test_strip_minutes_sources()
+    test_clean_delivered_minutes()
+    test_check_minutes_dup()
     print(f"\n合计 {passed + failed}，PASS {passed}，FAIL {failed}")
     return 0 if failed == 0 else 1
 
