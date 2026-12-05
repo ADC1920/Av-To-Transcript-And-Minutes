@@ -1298,9 +1298,11 @@ def render_docx(md_path: Path, docx_path: Path, stem_dir: Path, verbose: bool = 
 
 
 def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
-                                 meeting: bool = False, opts: dict = None) -> str:
+                                 meeting: bool = False, opts: dict = None,
+                                 media_dir: Path | None = None) -> str:
     """人声 wav -> qwen_asr 转写 -> md（转写文稿/会议原文）-> article-format 排版 docx
     opts 键：threshold / diarize_engine / hotwords / names / srt / engine / extra / verbose
+    media_dir：素材所在目录，仅用于发现落在那里的纪要（默认 None 时只查工作子目录）
     返回 'done' / 'skip' / 'novoice' / 'redocx'（md 已在，仅补排版）"""
     opts = opts or {}
     out_stem = f"会议原文-{stem}" if (meeting or opts.get("split_channels")) else f"转写文稿-{stem}"
@@ -1427,31 +1429,50 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
     # 纪要不是管线产物（会话内 AI 按模板写），但同目录若已有纪要，顺手导出结构化 JSON
     # 并跑一次质量校验：这一步把「给人看的纪要」和「给程序用的字段」接上，
     # 也让格式违规在交付前就暴露，而不是等人工发现。
-    handle_minutes_sidecars(stem_dir, media.parent if opts.get("flat") else None,
-                            out_stem, md_path)
+    # 素材目录按调用方传入：纪要按照交付规则落在录音目录，与是否 --flat 无关。
+    handle_minutes_sidecars(stem_dir, media_dir, out_stem, md_path)
     return "done"
 
 
-def handle_minutes_sidecars(stem_dir: Path, flat_dir: Path | None,
+def _find_minutes(stem_dir: Path, media_dir: Path | None, out_stem: str) -> Path | None:
+    """定位纪要文件：先工作子目录，再素材所在目录。
+
+    meeting-notes-expert v1.23.0 起纪要固定交付到录音目录
+    （`<录音目录>/会议纪要-<录音名>.docx`），所以非 --flat 模式也必须查 media_dir——
+    只看工作子目录会让新落点下的纪要永远发现不了。"""
+    stem = out_stem.split("-", 1)[-1]
+    dirs = [stem_dir]
+    if media_dir is not None and media_dir != stem_dir:
+        dirs.append(media_dir)
+    for d in dirs:
+        for ext in (".md", ".docx"):
+            p = d / f"会议纪要-{stem}{ext}"
+            if p.is_file():
+                return p
+    return None
+
+
+def handle_minutes_sidecars(stem_dir: Path, media_dir: Path | None,
                             out_stem: str, source_md: Path) -> None:
     """纪要旁挂产物：结构化 JSON 导出 + 质量校验。
 
     触发条件是「同目录存在纪要」，不是「本次转写成功」，因为纪要往往在转写之后
     由会话内 AI 写出——管线重跑一次就会自动补上 JSON，不需要另外手工跑命令。
 
+    JSON 落工作子目录而不是纪要旁边：交付规则要求录音目录只多出纪要 docx 一件，
+    把 json 也放过去会破坏这条；代价是 --flat 删工作目录时 json 一并消失，
+    此时纪要 docx 仍在录音目录。
+
     任何异常都只告警不抛出：纪要是人写的稿子，校验失败不该让转写结果被判失败，
     更不该阻断批量里其余素材。"""
-    stem = out_stem.split("-", 1)[-1]
-    candidates = [stem_dir / f"会议纪要-{stem}.md", stem_dir / f"会议纪要-{stem}.docx"]
-    if flat_dir is not None:
-        candidates += [flat_dir / f"会议纪要-{stem}.md", flat_dir / f"会议纪要-{stem}.docx"]
-    minutes = next((p for p in candidates if p.is_file()), None)
+    minutes = _find_minutes(stem_dir, media_dir, out_stem)
     if minutes is None:
         return
     tool = SCRIPT_DIR / "tools" / "minutes_quality.py"
     if not tool.is_file():
         return
-    out_json = minutes.with_suffix(".json")
+    stem = out_stem.split("-", 1)[-1]
+    out_json = stem_dir / f"会议纪要-{stem}.json"
     cmd = [sys.executable, str(tool), str(minutes), "--export", "--check",
            "--out", str(out_json), "--source", str(source_md)]
     # 校验结论要让人在主管线日志里看到：这一步的价值就是「格式问题在交付前暴露」，
@@ -1466,6 +1487,69 @@ def handle_minutes_sidecars(stem_dir: Path, flat_dir: Path | None,
     except OSError:
         print(f"[提示] {minutes.name}：纪要导出或校验未完成，已保留原始稿"
               f"（转写结果不受影响）", file=sys.stderr)
+
+    # 先查重复再清洗：清洗会在句末删掉出处锚点，句子变短后 containment 略降，
+    # 而且重复问题与锚点无关，早报一次避免清洗后再想回溯原句。
+    _check_minutes_dup(minutes)
+    _clean_delivered_minutes(minutes)
+
+
+def _check_minutes_dup(minutes: Path) -> None:
+    """纪要跨节重复自检：同一件事在几节各写一遍是最高频的返工原因。
+
+    只告警不阻断：重复属于文体问题，不影响可用性，但它必须被看见——
+    实测首版 4300 字与去重后 1943 字信息量相同，读者多读的那一半全是重复。
+
+    清洗之前先查：出处锚点还没剥离时句子更长，containment 更稳。
+    """
+    tool = SCRIPT_DIR / "tools" / "check_minutes_dup.py"
+    if not tool.is_file():
+        return
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(tool), str(minutes)],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", check=False, env=child_env(), shell=False)
+        for line in ((proc.stdout or "") + (proc.stderr or "")).strip().splitlines():
+            if line.strip():
+                print(f"[纪要去重] {line.strip()}")
+    except OSError as exc:
+        print(f"[提示] {minutes.name}：重复检测未执行（{type(exc).__name__}）",
+              file=sys.stderr)
+
+
+def _clean_delivered_minutes(minutes: Path) -> None:
+    """交付稿清洗：剥离出处标注，并提醒改写逐字原话。
+
+    为什么要挂在管线里而不是留给人工：出处与整句口语原话都是「校验需要、交付不要」
+    的东西，靠每次记得手工跑一步必然漏（2026-12-05 实测漏了两轮才被用户指出）。
+    挂进收尾即「只要管线跑过，同目录的纪要就一定被清洗过」，不再依赖记忆。
+
+    只对落在素材目录的 docx 生效，且只就地改那一份：
+      - 工作子目录里的 md 稿是要喂给校验器的，剥了出处会让溯源全部失效，故不动。
+      - 有长引文时只告警不改写——改写属于语义判断，脚本做不了，硬改会歪曲原意。
+
+    清洗失败只告警：它不该让一次成功的转写被判失败。"""
+    if minutes.suffix.lower() != ".docx":
+        return
+    tool = SCRIPT_DIR / "tools" / "strip_minutes_sources.py"
+    if not tool.is_file():
+        return
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(tool), str(minutes), "--quiet"],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", check=False, env=child_env(), shell=False)
+        merged = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        for line in merged.splitlines():
+            if line.strip():
+                print(f"[纪要清洗] {line.strip()}")
+        if proc.returncode != 0:
+            print(f"[纪要清洗] {minutes.name} 仍需人工处理（见上），"
+                  f"交付前请改写后再跑一次", file=sys.stderr)
+    except OSError as exc:
+        print(f"[提示] {minutes.name}：交付稿清洗未完成（{type(exc).__name__}），"
+              f"纪要仍可用", file=sys.stderr)
 
 
 def _is_under(path: Path, root: Path) -> bool:
@@ -1635,8 +1719,9 @@ def separate_one(media: Path, out_dir: Path, force: bool, do_asr: bool = True,
     if all_done and not force:
         # 跳过分支也要过一遍纪要旁挂：纪要往往在转写之后才写出来，
         # 只挂在出稿路径上会让「转写完成后补写的纪要」永远等不到导出，除非 --force 全重跑。
-        handle_minutes_sidecars(stem_dir, media.parent if opts.get("flat") else None,
-                                out_stem, stem_dir / f"{out_stem}.md")
+        # 素材目录始终传入，纪要在录音目录时也能被发现（v1.23.0 纪要交付口径）。
+        handle_minutes_sidecars(stem_dir, media.parent, out_stem,
+                                stem_dir / f"{out_stem}.md")
         if opts.get("clean"):
             removed = clean_intermediates(stem_dir)
             if removed:
@@ -1725,7 +1810,8 @@ def separate_one(media: Path, out_dir: Path, force: bool, do_asr: bool = True,
 
     # 3) 人声转文字 + 文章/纪要排版（--no-asr 可跳过）
     if do_asr:
-        result = transcribe_and_write_article(stem_dir, media.stem, force, meeting, opts)
+        result = transcribe_and_write_article(stem_dir, media.stem, force, meeting, opts,
+                                              media_dir=media.parent)
         # resrt=只补字幕：不触发 --flat 的目录清理（md/docx 早就摊出去了或本就在原位），
         # 但 --clean 该照做，否则补字幕顺带留下的中间件会一直占盘
         if opts.get("clean") and result in ("done", "redocx", "resrt"):
